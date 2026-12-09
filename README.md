@@ -31,8 +31,8 @@ statusline.js             the status line above the footer
 subagent-statusline.js    one row per subagent in the agent panel
 install.js                installer and uninstaller in one file
 examples/                 mock payloads, plus a transcript that proves the dedup
-test/run.js               143 assertions, no framework
-scripts/verify-static.js  proves no network code; prints hashes for --sha256
+test/run.js               154 assertions, no framework
+scripts/verify-static.js  source-pattern + runtime check for network/update code; prints --sha256 hashes
 ```
 
 ---
