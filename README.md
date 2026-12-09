@@ -4,15 +4,20 @@ A Node.js statusline for Claude Code. Renders model identity, context runway,
 rate-limit pace, a persistent multi-window cost ledger, and repo and git state
 in four lines. Runs on Windows, macOS and Linux from the same files.
 
+**Static build.** The status line makes no network requests. There is no
+self-updater, no usage-endpoint fetch and no background `git fetch`. The only
+subprocesses are a cached local `git status` and, when RTK is installed, a local
+`rtk gain`. To update, re-run the installer.
+
 ![Four rendered examples. An everyday session on a Pro or Max subscription, with both rate-limit windows cool and one untracked file in the tree. A billed plan (API key, Bedrock, Vertex, Enterprise) where the windows give way to a spend gauge against a $750 monthly allocation and the blended cost per million tokens. The companion subagent statusline, with one row per visible teammate below the prompt. And every field rendered at once: model identity with the 1M-context, effort, thinking, fast and plugin tags; context, cache, long-context and both rate-limit windows with pace arrows; the four cost windows with burn rate and API share; repo, branch, working-tree and worktree state; and the session agent](assets/statusline-overview.png)
 
 |           |                                                                                                                                            |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | Install   | One piped command - see [Installation](#installation)                                                                                      |
-| Scripts   | `~/.claude/statusline.js` (3095 lines) · `~/.claude/subagent-statusline.js` (390 lines)                                                    |
+| Scripts   | `~/.claude/statusline.js` (2537 lines) · `~/.claude/subagent-statusline.js` (489 lines)                                                    |
 | Ledger    | `~/.claude/statusline/cost_ledger.json` (created on first run)                                                                              |
 | Config    | `statusLine` and `subagentStatusLine` blocks in `~/.claude/settings.json`                                                                  |
-| Runtime   | Node.js ≥ 14.17 - built-ins only (`fs`, `path`, `os`, `child_process`; `https`/`crypto` lazily, in the optional updater). No dependencies. |
+| Runtime   | Node.js ≥ 14.17 - built-ins only (`fs`, `path`, `os`, `child_process`). No network. No dependencies. |
 | Platforms | Windows, macOS, Linux                                                                                                                      |
 | Cost      | ~120 ms for a render that respawns git, ~65 ms for one served from the git cache, ~63 ms outside a repo. ~66 ms for the subagent panel. No API tokens. |
 | Licence   | MIT                                                                                                                                        |
@@ -24,9 +29,10 @@ in four lines. Runs on Windows, macOS and Linux from the same files.
 ```text
 statusline.js             the status line above the footer
 subagent-statusline.js    one row per subagent in the agent panel
-install.js                installer, updater and uninstaller in one file
+install.js                installer and uninstaller in one file
 examples/                 mock payloads, plus a transcript that proves the dedup
-test/run.js               148 assertions, no framework
+test/run.js               154 assertions, no framework
+scripts/verify-static.js  source-pattern + runtime check for network/update code; prints --sha256 hashes
 ```
 
 ---
@@ -119,14 +125,6 @@ gets a fix. And the runtime is free: Node is already a hard requirement.
 
 ```text
 --dry-run           print every action, change nothing
---auto-update       check GitHub for a newer statusline once a day (off by default)
---no-auto-update    turn a previously enabled auto-update back off
---usage             read the server's own per-model weekly limit from the
-                    Claude OAuth usage endpoint (off by default). Costs no
-                    tokens; refreshes in the background about once a minute.
-                    On macOS the first refresh raises one Keychain prompt --
-                    answer "Always Allow" and it never returns.
---no-usage          turn the usage endpoint back off and delete its cache
 --main-only         install the status line, not the subagent panel
 --subagent-only     install the subagent panel, not the status line
 --interval <sec>    statusLine refreshInterval (default 1)
@@ -156,7 +154,7 @@ either without the other. See
 | `<config>/subagent-statusline.js`    | the subagent panel, same                                            |
 | `<config>/settings.json`             | `statusLine` + `subagentStatusLine` keys; every other key preserved |
 | `<config>/settings.json.bak`         | copy of your settings taken before the write                        |
-| `<config>/statusline/state.json`     | sha256 of what was installed (for the update edit-check) plus the `--auto-update` and `--usage` opt-ins |
+| `<config>/statusline/state.json`     | sha256 of what was installed, for the record                        |
 
 `<config>` is `$CLAUDE_CONFIG_DIR` if set, else `~/.claude`. Nothing outside it
 is ever touched. `cost_ledger.json` moves into `statusline/` with everything
@@ -214,8 +212,7 @@ Still two files and one key, if you would rather. Copy `statusline.js` and
 }
 ```
 
-`~` is expanded by Claude Code on every platform, including Windows. A manual
-install has no manifest, so [auto-update](#auto-update) stays off for it.
+`~` is expanded by Claude Code on every platform, including Windows.
 
 ---
 
@@ -250,46 +247,28 @@ but it does not touch `subagentStatusLine` or delete any files.
 
 ---
 
-## Auto-update
+## Updating
 
-**Off by default.** Turn it on at install time:
+There is no auto-update. Nothing on this machine downloads or replaces code on a
+schedule. To update, re-run the installer: it is the same command as a fresh
+install. `--ref v1.2` pins an install to a tag.
+
+### Pinned install (reproducible)
+
+A branch or tag can move. For an install that cannot change under you, pin
+both the commit and the file hashes:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/GridFlowTech/claude-statusline/main/install.js | node - --auto-update
+REF=<40-char commit sha>
+curl -fsSL https://raw.githubusercontent.com/GridFlowTech/claude-statusline/$REF/install.js | node - \
+  --ref $REF \
+  --sha256 statusline.js=<sha256> \
+  --sha256 subagent-statusline.js=<sha256>
 ```
 
-Off by default because the honest description of the feature is _this machine
-runs code downloaded from GitHub on a schedule, without asking_. That is a
-reasonable trade for a statusline you want to keep current, and a bad default to
-impose on someone who did not ask for it. `--no-auto-update` turns it back off;
-so does setting `autoUpdate` to `false` in `~/.claude/statusline/state.json`.
-
-When it is off, the whole feature costs one field lookup on state the render
-has already read.
-
-When it is on, the render path still does no network I/O. It checks the age of a
-marker file and, at most once a day, spawns a **detached** child that outlives
-the render - the bar is already printed by the time the child does anything. The
-child then refuses to install anything that is not, in order:
-
-1. listed in the manifest written at install time,
-2. byte-identical to what that install put on disk,
-3. over 4 KB and starting with the expected shebang,
-4. parseable by `node --check`.
-
-Only then does it rename the new file into place, atomically.
-
-Step 2 is the one worth knowing about: **if you have edited your copy, the
-updater leaves it alone, permanently.** The tunables at the top of
-`statusline.js` are meant to be edited, and an updater that silently reverted
-them would be a bug. To get back on the update track after editing, re-run the
-installer.
-
-`--ref v1.2` pins an install to a tag, and the updater follows that same ref
-rather than jumping to `main`.
-
-To update once, by hand, without ever enabling the daily check - re-run the
-installer. It is the same command as a fresh install.
+Get the hashes from a clone you have read: `git checkout $REF && node
+scripts/verify-static.js` prints them. A hash that does not match aborts the
+run before any file or setting is written, in `--dry-run` too.
 
 ### `refreshInterval`
 
@@ -372,8 +351,7 @@ Ctx 15% · In 152,002 Out 153,470 · Cache 98%:4:12 · LngCtx 76% · 5h 90%:20%�
 | `7d`        | `rate_limits.seven_day`             | Subscription plans only.                                               |
 | `Bgt`       | ledger + `CC_STATUSLINE_BUDGET`     | Billed plans only, and only with a budget set. See below.              |
 | `$/Mtok`    | `cost` + **transcript**             | Billed plans only, and only with a readable transcript.                |
-| `Fable n%`  | [usage endpoint](#usage-endpoint)   | Share of the Fable allowance spent, straight from the server. Trails the line. See below. |
-| `Fable ~n%` | ledger + `rate_limits.seven_day`    | The same figure *estimated* locally, when the server's is unavailable. The tilde is the difference. Only while Fable is the active model. |
+| `Fable ~n%` | ledger + `rate_limits.seven_day`    | Share of the Fable allowance spent, *estimated* locally. Trails the line. Only while Fable is the active model. |
 
 Context and rate limits share one line because they answer the same question -
 how much runway is left - and because merging them lets the width budget be
@@ -542,22 +520,12 @@ missing from `PATH`, the answer still cost a full spawn to establish.
 The one cost is that a refresh marks the ledger record dirty, so the ledger is
 now written at most once per 3 s rather than only when a cost figure moves.
 
-### Background fetch
+### No background fetch
 
-Ahead/behind counts are only as fresh as the last `git fetch`. The script kicks
-off a detached `git fetch --quiet --prune` so the numbers keep meaning
-something, under two deliberate restrictions carried over from the reference:
+Ahead/behind counts are as fresh as your own last `git fetch`. The status line
+never fetches: it runs `git status` and nothing that touches a remote.
 
-- **Opt-in per repo.** Only repos containing a `local/` directory are fetched.
-- **Debounced to 600 s per branch**, tracked in `<repo>/local/.fetch-lock` as
-  TSV (`<branch>\t<epoch seconds>`).
-
-The timestamp is stamped **before** the spawn, so a fetch that fails still
-debounces - otherwise a broken remote means a fetch attempt on every single
-render. The child is detached and `unref`'d, so this process exits immediately
-regardless of how long the fetch takes.
-
-Set `CC_STATUSLINE_NOGIT=1` to skip all of this. With the cache in place that
+Set `CC_STATUSLINE_NOGIT=1` to skip git entirely. With the cache in place that
 now only reclaims the ~57 ms of a refresh render, not of every render - and it
 costs you the branch cell permanently.
 
@@ -1015,23 +983,15 @@ comfortable if it is all Sonnet and nearly spent if it is all Fable. So the cell
 reports Fable's own bucket against the Fable allowance rather than against the
 whole limit.
 
-There are two ways to get that number, and the tilde tells you which one you are
-looking at:
-
-| Cell | Source |
-|------|--------|
-| `Fable 2%` | the server's own figure, from the [usage endpoint](#usage-endpoint) |
-| `Fable ~2%` | the local estimate below |
+The cell is always a local estimate, marked by the tilde: `Fable ~2%`.
 
 Coloured on the percentage itself - green < 70, yellow ≥ 70, red ≥ 90. This is a
 share of an allowance, not a context length, so it does not use the token-based
-[Ctx](#ctx) scale. A server figure carrying
-a `warning` or `critical` severity is escalated beyond what its percentage alone
-would earn; severity can only ever make the cell *more* alarming, never less.
+[Ctx](#ctx) scale.
 
 #### The estimate
 
-Without the usage endpoint the payload carries no model-scoped weekly bucket -
+The payload carries no model-scoped weekly bucket -
 `rate_limits` is exactly `five_hour` and `seven_day` - so the only way to split
 the weekly figure by model is to weight it by the model's share of local ledger
 spend over the same window:
@@ -1054,171 +1014,18 @@ in `raw%` that is a policy assumption rather than a payload field, which is why
 it is the only knob - the default tracks the July 2026 policy and the env var
 covers it moving.
 
-#### `k` - the learned correction
+#### `k` - a stored correction
 
-`raw%` assumes a dollar of Fable and a dollar of Sonnet consume the same fraction
-of the weekly limit. They do not, exactly, and the size of the error depends on
-things no formula here can see: whether the server normalises its scoped bucket
-against the Fable allowance or against the whole weekly limit, and what model mix
-and reasoning effort your account actually runs at.
-
-So it is measured rather than assumed. Every render that has **both** the server
-figure and the local estimate records the ratio between them:
-
-```text
-k ← 0.75 × k + 0.25 × (server% / raw%)      clamped to [0.2, 5]
-```
-
-`k` lives in the ledger as `fcal` and is applied whenever the server figure is
-missing - offline, token expired, or the endpoint switched off. Samples below 2%
-on either side are discarded: their quotient is dominated by rounding. One render
-with the endpoint on is enough to seed it; it converges within an hour of use and
-re-converges on its own if your habits change.
-
-Turn the endpoint off and `k` simply stops updating - the last value learned goes
-on correcting the estimate.
+An earlier, networked build could learn a correction factor `k` and store it in
+the ledger as `fcal`. This build applies a stored `k` but never updates it. With
+no stored value, `k` is 1.
 
 **The cell reads low on first install.** The Fable bucket is a ledger field
 sessions predating it carry no attribution for, so the estimate starts near zero
-and becomes accurate once the rolling seven-day window has turned over. The
-server figure has no such warm-up. Both collapse entirely on a billed plan, which
+and becomes accurate once the rolling seven-day window has turned over. It
+collapses entirely on a billed plan, which
 is correct: there is no Fable allowance to pace against there, only dollars, and
 `Bgt` already covers those.
-
-## Usage endpoint
-
-**Off by default.** Turn it on with `install.js --usage`, off again with
-`--no-usage`.
-
-`GET https://api.anthropic.com/api/oauth/usage`, authenticated with the same
-OAuth bearer Claude Code already holds, answers the question the statusline
-payload cannot:
-
-```json
-{ "limits": [
-    { "kind": "session",       "percent": 18, "severity": "normal" },
-    { "kind": "weekly_all",    "percent":  8, "severity": "normal" },
-    { "kind": "weekly_scoped", "percent":  2, "severity": "normal",
-      "scope": { "model": { "display_name": "Fable" } } } ] }
-```
-
-`weekly_scoped` is the per-model weekly bucket, computed server-side and already
-expressed as a percentage of that model's own allowance. It is a measurement
-where the `Fable` estimate is an inference, so when it is available it wins - and
-it is matched to whatever model you are on by family name, so an account with a
-scoped bucket for something other than Fable gets that reported too, under the
-server's own label for it.
-
-**It costs no tokens.** There is no inference behind it; it is account metadata,
-the same figures `/usage` shows.
-
-### Which plans
-
-| Plan | |
-|------|--|
-| Pro / Max | Works. This is what it was built against. |
-| Team / Enterprise seat | Should work - same OAuth credential, and the response already carries `member_dashboard_available`, an org-seat concept. **Unverified**: developed on a `max` account. An org with no per-model limits gets `session` and `weekly_all` only, no `weekly_scoped`, so the cell collapses and the [gate](#when-it-actually-refreshes) drops to hourly retries. Degrades, does not break. |
-| API key, Bedrock, Vertex | Inert **by design**. There is no `claudeAiOauth` credential on those deployments, so the child exits without making a request and no cache is ever written. The bar falls back to the `Bgt` budget cell exactly as before. |
-
-Managed environments get the right defaults without any of this: the feature is
-off unless a flag file exists, and `CC_STATUSLINE_USAGE=0` forces it off
-fleet-wide through environment policy without touching files.
-
-### How it stays off the render path
-
-The render loop runs on a 300 ms debounce and a TLS round trip inside it would
-make the bar stutter. So the work splits exactly the way [auto-update](#auto-update)
-does:
-
-| | |
-|---|---|
-| **render** | one `statSync` on the flag, one on a debounce marker, one small `readFileSync`. When the marker ages past the TTL it is touched and a **detached** child is spawned. This render draws whatever was already cached and never waits. |
-| **child** | reads the credential, makes the request, writes the cache, exits. Nothing it does can delay a frame. |
-
-The marker is stamped *before* the spawn, so a request that fails - offline, 401,
-rate limited - still debounces for a full TTL instead of re-arming on every
-render. A failed refresh leaves the previous snapshot in place.
-
-There is no daemon. Refreshes ride the render loop, so a machine with Claude
-Code closed makes no requests at all.
-
-### When it actually refreshes
-
-The endpoint answers for the whole account, but only a model with a scoped
-bucket has anything to draw from it. Polling every 90s while on a model that has
-none would be traffic bought for nothing, so the full cadence is gated:
-
-| Condition | Cadence |
-|-----------|---------|
-| Nothing cached yet | one bootstrap request, whatever the model |
-| Snapshot older than an hour | one request, whatever the model |
-| This model has a scoped bucket, or is Fable | every TTL (90s) |
-| Otherwise | none |
-
-The two model-blind escapes are not optional. A model earns a scoped bucket by
-appearing in a response, so a gate that only refreshed for models already known
-to have one could never discover the first - the hourly retry is what picks up a
-bucket Anthropic adds later, at roughly 1/40th the traffic of the full cadence.
-
-Fable stays on the full cadence even with no bucket cached, because its
-[fallback estimate](#k---the-learned-correction) is calibrated from exactly these
-responses.
-
-Past **one hour** without a successful refresh the cached figure stops counting
-as a measurement and the calibrated estimate takes over. An hour of drift on a
-seven-day window is negligible; an hour of silence means something is actually
-broken, and presenting a stale measurement as current is the one failure worse
-than presenting an estimate.
-
-### Credentials
-
-| Platform | Store |
-|----------|-------|
-| Windows, Linux, WSL | `<config>/.credentials.json` |
-| macOS | login Keychain, service `Claude Code-credentials` |
-
-On macOS the child shells out to `security find-generic-password -w`. **The first
-refresh raises one Keychain prompt** naming `/usr/bin/security` - answer *Always
-Allow* and it never returns. That prompt is precisely why the read happens in the
-detached child: a blocking dialog on the render path would freeze the status bar.
-
-The Keychain is consulted only when `CLAUDE_CONFIG_DIR` is unset. A caller that
-pointed the statusline at a specific config directory means the credentials in
-*that* directory, and honouring it is what keeps a sandboxed config - the test
-suite included - from ever reaching the real account.
-
-The token is read, used once, and never stored, logged, or written to the cache.
-
-### Hardening
-
-- **No redirects are followed.** The request carries a bearer token; following a
-  302 would hand that credential to whatever host the redirect names. The
-  self-updater does follow redirects, because it sends no credential at all -
-  the two deliberately do not share a fetch helper.
-- The response is capped at 256 KB (the real one is ~1.5 KB) and timed out at 10 s.
-- Only the fields the bar draws are cached. Percentages are clamped, severities
-  whitelisted, model names stripped to `[\w .+-]` and clipped to 24 chars.
-- The cache is re-validated and re-sanitised **on read**, not merely on write. It
-  is a file in a shared config directory, and anything that can write it would
-  otherwise get a string into your terminal on the next render. Symlinks and
-  files over 64 KB are refused outright.
-- Written by atomic rename, so a render can never read a half-written cache.
-
-### Files and settings
-
-| Path | |
-|------|--|
-| `<config>/statusline/state.json` | `usage: true` opts in; the feature is off without it |
-| `<config>/statusline/usage.json` | the cached snapshot, ~300 bytes |
-| `<config>/statusline/jobs.json` | `usage` stamp, the refresh debounce |
-
-| Variable | Default | |
-|----------|---------|--|
-| `CC_STATUSLINE_USAGE=0` | - | Kill switch. Forces the feature off even with the flag present. It cannot turn it *on* - opting in is a deliberate on-disk act, so a stray inherited variable can never start network traffic. |
-| `CC_STATUSLINE_USAGE_TTL` | `90` | Seconds between refreshes, clamped to `[60, 600]`. The bucket it feeds moves by single-digit percent per *day*, so anything under a minute is waste. |
-
-`--no-usage` deletes the cache along with the flag: leaving account data behind
-after you opted out is the wrong default.
 
 ### Burn rate
 
@@ -1298,14 +1105,14 @@ therefore require local state.
 | `fab`                    | Of that total, the part that accrued while Fable was the active model.                     |
 | `days`                   | `YYYY-MM-DD` (local) -> `[total, fableShare]` accrued that day. **The bucketing unit.**    |
 | `gDir` `gTs`             | Directory the cached `git status` describes, and when it was taken.                        |
-| `gSt` `gRoot`            | The cached status itself, and the repo root the fetch debounce needs.                      |
+| `gSt` `gRoot`            | The cached status itself, and the repo root (kept for format compatibility; unused here).  |
 | `tPath`                  | Transcript this session's token totals were accumulated from.                              |
 | `tOff`                   | Byte offset consumed so far - the incremental read resumes here.                           |
 | `tId`                    | Last counted message id, so streamed duplicates are not recounted across a chunk boundary. |
 | `tOut` `tIn` `tCc` `tCr` | Cumulative output / fresh input / cache-creation / cache-read tokens.                      |
 
 `fcal` sits beside `sessions` rather than inside it: it is an account-wide
-correction, not a per-session fact. See [`k`](#k---the-learned-correction).
+correction, not a per-session fact. See [`k`](#k---a-stored-correction).
 
 The token fields share this record rather than living in their own store: a
 separate file would mean two file round-trips per render for the same session.
@@ -1414,7 +1221,7 @@ The share is `avg_savings_pct` for the current project, the count is
 Detection cannot work like the plugins do. There is no mode file to read - the
 only source of the figure is `rtk gain`, and that is a process spawn costing
 ~50 ms, an order of magnitude more than the entire render budget. So the badge
-borrows the [usage endpoint](#usage-endpoint)'s split:
+splits the work:
 
 - **Render path** - reads `~/.claude/statusline/rtk.json` and nothing else.
 - **Detached child** - `statusline.js --rtk-refresh`, spawned _after_ stdout is
@@ -1451,9 +1258,8 @@ Everything the status line keeps lives in `<config>/statusline/`, one file per
 
 | File         | Written by                         | Contents                                                     |
 | ------------ | ---------------------------------- | ------------------------------------------------------------ |
-| `state.json` | `install.js`, and the update child | install hashes, `repo`/`ref`, `autoUpdate`, `usage`          |
-| `jobs.json`  | the render process                 | epoch-ms stamp per background job: `update`, `usage`, `rtk`, `sweep` |
-| `usage.json` | the `--usage-refresh` child        | the cached rate-limit snapshot                               |
+| `state.json` | `install.js`                       | install hashes, `repo`/`ref`                                 |
+| `jobs.json`  | the render process                 | epoch-ms stamp per background job: `rtk`, `sweep`            |
 | `rtk.json`   | the `--rtk-refresh` child          | the cached savings figure, per project                       |
 | `cost_ledger.json` | the render process           | per-session cost and token history, bucketed by day          |
 
@@ -1515,12 +1321,13 @@ beside them.
 Nothing needs doing:
 
 - **Every reader falls back** to its old path when the new file is absent, so a
-  `statusline.js` that self-updated before `install.js` was re-run keeps its
-  opt-ins and its cached figures. Once the new file exists the fallback is never
-  consulted again, so the transition costs nothing in the steady state.
-- **The installer migrates** on its next run: the ledger and the two caches
-  move, the rest is deleted. The three job stamps are not carried over - losing
-  them costs one early run of each background job.
+  `statusline.js` copied in before `install.js` was re-run keeps its cached
+  figures. Once the new file exists the fallback is never consulted again, so
+  the transition costs nothing in the steady state.
+- **The installer migrates** on its next run: the ledger and the RTK cache
+  move, the rest is deleted (including any old usage-endpoint snapshot). Job
+  stamps are not carried over - losing them costs one early run of each
+  background job.
 - **The ledger migrates itself** even without the installer: the whole store is
   rewritten on every save, so the first render after the upgrade reads the old
   path and writes the new one with the history intact. Months of spend must not
@@ -1542,7 +1349,6 @@ Nothing needs doing:
 | `PACE_FAST_PROJECTED`       | `115`   | Projected % above which the arrow turns red.                                  |
 | `PACE_SLOW_PROJECTED`       | `85`    | Projected % below which the arrow turns green.                                |
 | `GIT_TIMEOUT_MS`            | `800`   | Hard kill for a hung `git status`.                                            |
-| `FETCH_DEBOUNCE_SECONDS`    | `600`   | Minimum gap between background fetches, per branch.                           |
 | `RTK_TTL_MS`                | `60000` | Minimum gap between RTK measurements, per project.                            |
 | `RTK_MAX_AGE_MS`            | `1800000` | Age at which an RTK figure stops being drawn at all.                        |
 | `RTK_MAX_ENTRIES`           | `16`    | Projects kept in the RTK cache before the oldest is evicted.                  |
@@ -1570,8 +1376,6 @@ In `subagent-statusline.js`:
 | `CC_STATUSLINE_BUDGET_RESET`  | `HH:MM` the budget period rolls over. `17:00` matches Console billing.           |
 | `CC_STATUSLINE_BUDGET_OFFSET` | Period spend the local ledger never saw.                                         |
 | `CC_STATUSLINE_FABLE_SHARE`   | Percent of the weekly limit Fable may use. Default `50`. Drives the `Fable` estimate. |
-| `CC_STATUSLINE_USAGE=0`       | Force the [usage endpoint](#usage-endpoint) off. Cannot turn it on - that needs `install.js --usage`. |
-| `CC_STATUSLINE_USAGE_TTL`     | Seconds between usage refreshes. Default `90`, clamped to `[60, 600]`.               |
 
 ---
 
@@ -1703,32 +1507,6 @@ by copy/paste, by editors, and by `core.autocrlf`.
 
 ## Troubleshooting
 
-**`Fable ~n%` never loses its tilde.**
-The tilde means the estimate is running because no server figure is available.
-In order: is the opt-in there (`usage: true` in
-`<config>/statusline/state.json`)? Is `CC_STATUSLINE_USAGE=0` set anywhere?
-Then run the refresh child in the foreground and look at what it leaves behind:
-
-```bash
-node ~/.claude/statusline.js --usage-refresh
-cat ~/.claude/statusline/usage.json
-```
-
-No file means the request failed. The usual causes are an expired token - open
-Claude Code once to refresh it - or, on macOS, a declined Keychain prompt. Check
-the credential is reachable by hand:
-
-```bash
-curl -s -H "Authorization: Bearer $(security find-generic-password -s 'Claude Code-credentials' -w | \
-  node -pe 'JSON.parse(require("fs").readFileSync(0)).claudeAiOauth.accessToken')" \
-     -H "anthropic-beta: oauth-2025-04-20" \
-     https://api.anthropic.com/api/oauth/usage
-```
-
-A snapshot that exists but is over an hour old is treated as stale by design and
-the estimate takes over; delete `statusline/jobs.json` to force a retry now
-rather than waiting out the TTL.
-
 **The bar is blank.**
 Run the script by hand with a mock payload:
 
@@ -1748,10 +1526,8 @@ absolute path to the `node` binary in the `command` string.
 **The bar feels slower than it used to.** That is the git subprocess, ~79 ms.
 `CC_STATUSLINE_NOGIT=1` removes it.
 
-**Branch shows but ahead/behind never change.** Ahead/behind come from the last
-fetch. The background fetch only runs in repos containing a `local/` directory,
-at most once per 600 s per branch. Create `local/` in the repo to opt in, or run
-`git fetch` yourself.
+**Branch shows but ahead/behind never change.** Ahead/behind come from your last
+fetch. The status line never fetches; run `git fetch` yourself.
 
 **Glyphs render as boxes.** Set `CC_STATUSLINE_ASCII=1`, or switch the console
 font to one with full Unicode coverage (Cascadia Mono, Consolas).
@@ -1939,8 +1715,9 @@ The same trust and `disableAllHooks` gates that apply to `statusLine` apply to
 ## Development
 
 ```bash
-node test/run.js       # 148 assertions across all three scripts
+node test/run.js       # 143 assertions across all three scripts
 node --check statusline.js && node --check subagent-statusline.js && node --check install.js
+node scripts/verify-static.js   # no network modules / foreign spawns; prints hashes
 ```
 
 To exercise the installer without touching your real config, point it somewhere
@@ -1961,11 +1738,12 @@ The installer cases work the same way: a real `install.js` process against a
 throwaway `--dir`, asserting on what actually lands on disk. They cover the
 `node -` piped form, key preservation, the settings backup, the abort on
 unparseable JSON, `--main-only`/`--subagent-only`, the manifest hashes, the
-uninstall, and - for the updater - that an edited file is never overwritten.
+uninstall, and that the old `--self-update` / `--usage-refresh` entry points
+are silent no-ops that leave an installed file untouched.
 
 **The suite is offline but for one case.** Every installer case passes
-`--local`, and every updater case is arranged so the updater bails out before
-its first network call. The exception is _the piped form never auto-detects the
+`--local`, and the static-build cases record every network call and child
+process the status line makes and fail on any network call or `git fetch`. The exception is _the piped form never auto-detects the
 cwd as a source_, which necessarily reaches for the network - it asserts only on
 the source line, printed before the first request, so it passes with or without
 a connection.
@@ -1980,10 +1758,10 @@ editors, and by `core.autocrlf`, and the damage is invisible until it isn't.
 300 ms debounce; a `require` outside Node's built-ins adds a module resolution
 walk to every single render.
 
-**The render path stays offline.** `https` and `crypto` are required lazily,
-inside the detached updater child. Requiring them at the top of `statusline.js`
-would put that cost on every render, including the renders of everyone who never
-turned auto-update on.
+**Nothing goes online.** Neither script requires `https`, `http`, `net` or
+`tls`. The test suite checks this in the source, and again at runtime with a
+preload that records every network call and child process, detached ones
+included.
 
 ---
 

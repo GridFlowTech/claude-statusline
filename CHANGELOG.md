@@ -3,8 +3,39 @@
 All notable changes to this project.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
-repository carries no version tags — the installer tracks `main` and self-updates
-from it — so sections are dated rather than numbered, newest first.
+repository carries no version tags — the installer tracks `main` — so sections
+are dated rather than numbered, newest first.
+
+## Unreleased (static build)
+
+### Removed
+
+- The daily self-updater (`install.js --auto-update`, `statusline.js --self-update`).
+- The OAuth usage-endpoint refresh (`install.js --usage`, `--usage-refresh`,
+  `CC_STATUSLINE_USAGE`, `CC_STATUSLINE_USAGE_TTL`). `Fable ~n%` is now always the
+  local estimate.
+- The detached background `git fetch` in repos with a `local/` directory.
+
+The status line now makes no network request. `--self-update` and
+`--usage-refresh` remain as silent no-ops, and `install.js` refuses
+`--auto-update` and `--usage`. A reinstall clears both opt-ins and deletes any
+cached usage snapshot.
+
+### Added
+
+- `install.js --sha256 NAME=HEX` (repeatable): the run aborts before any file
+  or setting is written when a fetched script does not hash to the pinned
+  value, in `--dry-run` too. Combined with `--ref <commit sha>` a remote
+  install no longer trusts a moving `main`.
+- `scripts/verify-static.js`: reviewer check for the installed scripts. A
+  source pattern check finds no network module and only three child-process
+  call forms (`git status` with fixed arguments, `rtk gain -p -f json`, and the
+  same script with `--rtk-refresh`, with plain options only: no shell, argv0
+  or env). A runtime trap then renders every example payload and records any
+  network module, fetch or other child process on the paths those renders
+  take. Any other command, function or argument list, such as `git fetch` or
+  `node -e`, fails the check. It is a reviewer aid, not a proof for every
+  possible input. Prints the hashes for `--sha256`.
 
 ## 2026-08-31
 

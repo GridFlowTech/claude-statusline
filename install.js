@@ -24,10 +24,9 @@
  *   <config>/settings.json              statusLine + subagentStatusLine keys,
  *                                       backed up to settings.json.bak first,
  *                                       every other key preserved
- *   <config>/statusline/state.json      sha256 of what we installed, so the
- *                                       auto-updater can detect local edits,
- *                                       plus the --auto-update and --usage
- *                                       opt-ins
+ *   <config>/statusline/state.json      sha256 of what we installed (a
+ *                                       record only; the static build has no
+ *                                       auto-updater and no network opt-ins)
  *   <config>/statusline/*.json          caches and job stamps the status line
  *                                       writes itself; migrated from the old
  *                                       <config>/.statusline-* dotfiles
@@ -40,6 +39,9 @@
  *   Nothing is installed until every file has been fetched AND passed
  *   `node --check`. A truncated download, an HTML error page or a 404 body
  *   fails the run before the first byte is written.
+ *   `--sha256 NAME=HEX` adds an integrity pin: a file whose bytes do not hash
+ *   to HEX aborts the run, also before anything is written. With `--ref` set
+ *   to a full commit sha this makes a remote install fully reproducible.
  * ========================================================================== */
 
 const fs = require('fs');
@@ -58,10 +60,9 @@ const MAIN = 'statusline.js';
 const SUB = 'subagent-statusline.js';
 
 // Everything we keep lives in <config>/statusline/, one file per writer. The
-// installer owns state.json -- the install hashes plus both opt-ins, including
-// the usage endpoint, which is the only thing here that reaches the network
-// with the user's credential and so must never start without being asked for.
-// The status line owns the rest and recreates them as needed.
+// installer owns state.json -- the install hashes. The status line owns the
+// rest and recreates them as needed. usage.json is only ever deleted: it was
+// written by the networked build's usage endpoint, which this build removed.
 const STATE_DIR = 'statusline';
 const STATE_FILE = 'state.json';
 const JOBS_FILE = 'jobs.json';
@@ -71,7 +72,7 @@ const LEDGER = 'cost_ledger.json';
 
 // The layout before those four files existed: eight dotfiles at the top level
 // of <config>. Migrated on install, removed on uninstall, and still readable
-// by a statusline.js that has self-updated but not been re-installed.
+// by a statusline.js that was copied in but not been re-installed.
 // Files worth keeping, and where they now live. The ledger is here for the
 // same reason the caches are: moved, never dropped.
 const LEGACY_MOVES = {
@@ -119,12 +120,11 @@ function parseArgs(argv) {
     interval: 1,
     source: 'auto',      // auto | local | remote
     scope: 'both',       // both | main | subagent
-    autoUpdate: false,
-    usage: false,
     dryRun: false,
     uninstall: false,
     purge: false,
     help: false,
+    pins: {},            // file name -> expected sha256 hex (--sha256)
   };
 
   for (let i = 0; i < tokens.length; i++) {
@@ -147,12 +147,24 @@ function parseArgs(argv) {
       }
       case '--local': opts.source = 'local'; break;
       case '--remote': opts.source = 'remote'; break;
+      case '--sha256': {
+        // NAME=HEX, repeatable. Checked against the exact bytes about to be
+        // installed, before anything is written, so a moved ref or a tampered
+        // download cannot install code the user did not review.
+        const m = /^([A-Za-z0-9._-]+)=([0-9a-fA-F]{64})$/.exec(value());
+        if (!m) die('--sha256 wants NAME=HEX, e.g. statusline.js=<64 hex chars>');
+        if (m[1] !== MAIN && m[1] !== SUB) die(`--sha256: unknown file ${m[1]} (expected ${MAIN} or ${SUB})`);
+        opts.pins[m[1]] = m[2].toLowerCase();
+        break;
+      }
       case '--main-only': opts.scope = 'main'; break;
       case '--subagent-only': opts.scope = 'subagent'; break;
-      case '--auto-update': opts.autoUpdate = true; break;
-      case '--no-auto-update': opts.autoUpdate = false; break;
-      case '--usage': opts.usage = true; break;
-      case '--no-usage': opts.usage = false; break;
+      // The networked build's opt-ins. Refused, not ignored, so nobody believes
+      // a feature is on that this build does not contain.
+      case '--auto-update': case '--usage':
+        die(`${t} is not available in the static build (no network features)`);
+        break;
+      case '--no-auto-update': case '--no-usage': break;   // already off, always
       case '--dry-run': opts.dryRun = true; break;
       case '--uninstall': opts.uninstall = true; break;
       case '--purge': opts.purge = true; break;
@@ -173,18 +185,13 @@ claude-statusline installer
 
 Options
   --dry-run           print every action, change nothing
-  --auto-update       check GitHub for a newer statusline once a day (off by default)
-  --no-auto-update    turn a previously enabled auto-update back off
-  --usage             read the server's own per-model weekly limit from the
-                      Claude OAuth usage endpoint (off by default). Costs no
-                      tokens; refreshes in the background about once a minute.
-                      On macOS the first refresh raises one Keychain prompt --
-                      answer "Always Allow" and it never returns.
-  --no-usage          turn the usage endpoint back off and delete its cache
   --main-only         install the status line, not the subagent panel
   --subagent-only     install the subagent panel, not the status line
   --interval <sec>    statusLine refreshInterval (default 1)
-  --ref <branch|tag>  install from a specific ref (default main)
+  --ref <branch|tag>  install from a specific ref (default main); a full
+                      40-char commit sha is the only immutable choice
+  --sha256 NAME=HEX   refuse to install NAME unless its sha256 is HEX
+                      (repeat once per file; nothing is written on mismatch)
   --dir <path>        target config dir (default $CLAUDE_CONFIG_DIR or ~/.claude)
   --local | --remote  force copying from this checkout, or downloading
   --uninstall         remove the settings keys and the installed scripts
@@ -477,8 +484,7 @@ async function install(opts) {
   say(`  config dir  ${posix(dir)}`);
   say(`  source      ${src.mode === 'local' ? posix(src.dir) : `${REPO}@${opts.ref}`}`);
   say(`  installing  ${files.join(', ')}`);
-  say(`  auto-update ${opts.autoUpdate ? 'on (daily)' : 'off'}`);
-  say(`  usage api   ${opts.usage ? 'on (background, ~90s)' : 'off'}\n`);
+  say(`  build       static (no self-update, no network at render time)\n`);
 
   // Parse settings.json BEFORE anything is fetched or written. If it is not
   // valid JSON this run is going to abort, and it should abort having left the
@@ -509,8 +515,22 @@ async function install(opts) {
     }
   }
 
-  // Files. The opt-ins are fields on the same object the hashes live on, so a
-  // half-written install cannot leave a flag on and a baseline missing.
+  // Pinned hashes. Checked in dry runs too: a dry run is how a user tests a
+  // pin before trusting it, so it must fail exactly where the real run would.
+  for (const name of Object.keys(opts.pins)) {
+    if (!files.includes(name)) die(`--sha256 names ${name}, which this run does not install. Nothing was written.`);
+  }
+  for (const name of files) {
+    const want = opts.pins[name];
+    if (!want) continue;
+    const got = sha256(loaded[name]);
+    if (got !== want) {
+      die(`${name} sha256 mismatch:\n  expected ${want}\n  got      ${got}\nNothing was written.`);
+    }
+    say(`${tag}pinned   ${name}  (sha256 ${got.slice(0, 12)}… matches)`);
+  }
+
+  // Files.
   const prior = readState(dir);
   const state = {
     v: 1,
@@ -518,8 +538,6 @@ async function install(opts) {
     ref: opts.ref,
     installedAt: new Date().toISOString(),
     files: {},
-    autoUpdate: opts.autoUpdate === true,
-    usage: opts.usage === true,
   };
   for (const name of files) {
     const dest = path.join(dir, name);
@@ -546,8 +564,7 @@ async function install(opts) {
 
   if (!opts.dryRun) {
     writeAtomic(settingsFile, JSON.stringify(cfg, null, 2) + '\n');
-    // state.json records what a clean install looks like. The auto-updater
-    // compares against it and stands down if you have edited a file since.
+    // state.json records what a clean install looks like, for the record.
     fs.mkdirSync(path.join(dir, STATE_DIR), { recursive: true });
     writeAtomic(path.join(dir, STATE_DIR, STATE_FILE), JSON.stringify(state, null, 2) + '\n');
     say(`${tag}wrote    ${posix(path.join(dir, STATE_DIR, STATE_FILE))}`);
@@ -556,22 +573,11 @@ async function install(opts) {
     if (migrated) say(`${tag}migrated ${migrated} file(s) from the old .statusline-* layout`);
   }
 
-  say(
-    opts.autoUpdate ? `${tag}enabled  daily auto-update`
-      : prior.autoUpdate ? `${tag}disabled auto-update`
-      : `${tag}off      auto-update (--auto-update turns it on)`
-  );
+  if (prior.autoUpdate) say(`${tag}disabled auto-update (not in the static build)`);
 
-  // Turning the usage endpoint off also drops the cached snapshot: a stale
-  // figure left on disk would be read by nothing, and leaving account data
-  // behind after the user opted out is the wrong default.
-  if (opts.usage) {
-    say(`${tag}enabled  usage endpoint`);
-    if (process.platform === 'darwin') {
-      say('         macOS: the first refresh raises one Keychain prompt for');
-      say('         "Claude Code-credentials" -- answer "Always Allow".');
-    }
-  } else if (prior.usage) {
+  // A snapshot left by the networked build's usage endpoint is read by nothing
+  // now, and account data should not outlive the feature that fetched it.
+  if (prior.usage || fs.existsSync(path.join(dir, STATE_DIR, USAGE_CACHE))) {
     if (!opts.dryRun) {
       try { fs.unlinkSync(path.join(dir, STATE_DIR, USAGE_CACHE)); } catch { /* best effort */ }
     }
