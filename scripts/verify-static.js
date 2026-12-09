@@ -128,10 +128,30 @@ function norm(s) {
 // ...spread that could carry them) fails: those can change what really runs.
 const ALLOWED_OPTION_KEYS = new Set(['cwd', 'encoding', 'timeout', 'windowsHide', 'maxBuffer', 'detached', 'stdio']);
 
-/** Keys of an object-literal source fragment, or null when it is not one. */
+/** Index of the bracket that closes the one at s[open], or -1. */
+function closeIndex(s, open) {
+  let depth = 0, quote = null;
+  for (let i = open; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+    if (c === '(' || c === '[' || c === '{') depth++;
+    if (c === ')' || c === ']' || c === '}') { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+/**
+ * Keys of an object-literal source fragment, or null when the fragment is not
+ * exactly one object literal (`{a:1} && {shell:1}` is not one).
+ */
 function literalKeys(frag) {
   const t = (frag || '').trim();
-  if (!t.startsWith('{')) return null;
+  if (!t.startsWith('{') || closeIndex(t, 0) !== t.length - 1) return null;
   return callArgs(t, 0).filter(Boolean).map((e) => {
     if (e.startsWith('...')) return '...';
     const m = /^(['"]?)([A-Za-z_$][\w$]*)\1\s*(:|$)/.exec(e);

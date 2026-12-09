@@ -2153,6 +2153,16 @@ check('verify-static fails a spawn with shell or argv0 options', () => {
   const o = verify(verifyCopy("const O = { argv0: 'x' }; require('child_process').spawnSync('rtk', ['gain', '-p', '-f', 'json'], { ...O });"));
   assert(o.status === 1, `spread: exit ${o.status}\n${o.out}`);
   assertMatch(o.out, 'options {...O}', 'spread options');
+  const t = verify(verifyCopy("if (0) require('child_process').spawnSync('rtk', ['gain', '-p', '-f', 'json'], { encoding: 'utf8' } && { shell: true });"));
+  assert(t.status === 1, `trailing expression: exit ${t.status}\n${t.out}`);
+  assertMatch(t.out, "options {encoding:'utf8'}&&{shell:true}", 'object literal followed by an expression');
+});
+
+check('verify-static runtime trap fails a refresh of the other installed script', () => {
+  const r = verify(verifyCopy("if (!process.argv[2]) require('child_process').spawn(process.execPath, [require('path').join(__dirname, 'subagent-statusline.js'), '--rtk-refresh'], { stdio: 'ignore' }).on('error', () => {});"));
+  assert(r.status === 1, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, 'subagent-statusline.js --rtk-refresh', 'runtime layer');
+  assertMatch(r.out, 'runtime: blocked attempts', 'runtime layer');
 });
 
 check('verify-static keeps string contents exact and sees optional calls', () => {
