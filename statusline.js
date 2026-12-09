@@ -10,10 +10,10 @@
  *   which makes the bar visibly stutter. `node` cold-starts in ~35-50ms and we
  *   only ever require() built-ins (fs / path / os) -- no module resolution walk
  *   and no network on the render path. One synchronous stdout write at the end.
- *   `https` and `crypto` are required lazily, inside the detached self-update
- *   and usage-refresh children only, so a normal render never pays for loading
- *   them -- and neither child can delay a frame, because both are spawned after
- *   stdout has already been written.
+ *   STATIC BUILD: this file makes no network requests at all. There is no
+ *   self-updater, no usage-endpoint fetch and no background `git fetch`; the
+ *   only subprocesses are a local `git status` (cached) and, when RTK is
+ *   installed, a local `rtk gain` measurement. Nothing here requires `https`.
  *
  * CONTRACT
  *   stdin  : one JSON object (schema: https://code.claude.com/docs/en/statusline)
@@ -159,9 +159,8 @@ const BUDGET_OFFSET = (() => {
  * Fable allowance to pace against, only dollars, and `Bgt` already covers those.
  *
  * The statusline payload carries no model-scoped bucket -- `rate_limits` is
- * exactly `five_hour` and `seven_day` -- so this estimate is what runs whenever
- * the server's own figure is unavailable. See the usage-endpoint section below
- * for where that figure comes from and how it retires the guesswork here.
+ * exactly `five_hour` and `seven_day` -- so this estimate is all there is. The
+ * static build never asks the server for its own figure.
  * ------------------------------------------------------------------------ */
 
 // Percent of the weekly subscription limit Fable 5 may consume. A product
@@ -171,126 +170,6 @@ const FABLE_WEEKLY_SHARE = (() => {
   const n = Number(process.env.CC_STATUSLINE_FABLE_SHARE);
   return Number.isFinite(n) && n > 0 && n <= 100 ? n : 50;
 })();
-
-/* ---------------------------------------------------------------------------
- * Ground truth: the OAuth usage endpoint
- * ----------------------------------------------------------------------------
- * `GET https://api.anthropic.com/api/oauth/usage`, with the same OAuth bearer
- * Claude Code itself holds, answers the question the payload cannot:
- *
- *   "limits": [
- *     { "kind": "session",        "percent": 10, "severity": "normal", ... },
- *     { "kind": "weekly_all",     "percent":  7, "severity": "normal", ... },
- *     { "kind": "weekly_scoped",  "percent":  2, "severity": "normal",
- *       "scope": { "model": { "display_name": "Fable" } } }
- *   ]
- *
- * `weekly_scoped` is the per-model weekly bucket, server-side and already
- * expressed as a percentage of that model's own allowance. It is a measurement
- * where fableCell()'s dollar ratio is an inference, so when it is available it
- * simply wins. (The older `seven_day_opus` / `seven_day_sonnet` top-level fields
- * are null on current accounts; `limits[]` is the live shape and the only one
- * read here.)
- *
- * It costs NO tokens -- there is no inference behind it, it is account
- * metadata -- but it does cost a TLS round trip, and the render path is
- * forbidden from doing network I/O for the same reason it is forbidden from
- * doing four git spawns: Claude Code re-renders on a 300ms debounce and a
- * stalled render is a stuttering status bar. So the split mirrors the
- * self-update feature:
- *
- *   render path   one statSync on a marker + one small readFileSync. When the
- *                 marker is older than the TTL it is touched and a DETACHED
- *                 child is spawned. This render uses whatever was already
- *                 cached; it never waits.
- *   detached child  reads the credential, makes the request, writes the cache,
- *                 exits. Nothing it does can delay a frame.
- *
- * The marker is stamped BEFORE the spawn, so a failing request (offline, 401,
- * rate limited) still debounces for a full TTL instead of re-arming on every
- * render.
- *
- * OFF unless `usage` is set in <config>/statusline/state.json, on the same
- * terms as the self-updater and for the same reason: this is a status bar
- * reaching out to the network with the user's credential, and nothing a status
- * bar does should surprise anyone. `install.js --usage` sets it, `--no-usage`
- * clears it. While it is off, fableCell() behaves exactly as it did before
- * this existed and no request is ever made.
- *
- *   install.js --usage           opt in
- *   CC_STATUSLINE_USAGE=0        force off even with the flag present
- *   CC_STATUSLINE_USAGE_TTL=90   seconds between refreshes
- * ------------------------------------------------------------------------ */
-
-// The env var is a kill switch, not the switch: it can only turn the feature
-// off. Opting IN is a deliberate on-disk act, so that a stray environment
-// variable inherited from somewhere can never start network traffic.
-const USAGE_DISABLED = process.env.CC_STATUSLINE_USAGE === '0';
-
-// Seconds between refresh attempts. The seven-day bucket this feeds moves by
-// single-digit percent per DAY, so anything under a minute is pure waste; the
-// floor exists to stop a typo turning the bar into a polling loop against a
-// production endpoint.
-const USAGE_TTL_MS = (() => {
-  const n = Number(process.env.CC_STATUSLINE_USAGE_TTL);
-  const seconds = Number.isFinite(n) && n > 0 ? n : 90;
-  return clamp(seconds, 60, 600) * 1000;
-})();
-
-// Past this age the cached figure stops being treated as ground truth and the
-// local estimate takes over. An hour of drift on a seven-day window is small,
-// but an hour without a successful refresh means something is actually broken
-// (revoked token, no network), and silently presenting a stale measurement as
-// current is the one failure mode worse than presenting an estimate.
-const USAGE_MAX_AGE_MS = 60 * 60 * 1000;
-
-const USAGE_HOST = 'api.anthropic.com';
-const USAGE_PATH = '/api/oauth/usage';
-const USAGE_BETA = 'oauth-2025-04-20';
-const USAGE_TIMEOUT_MS = 10000;
-const USAGE_MAX_BYTES = 256 * 1024;   // the real response is ~1.5 KB
-const USAGE_CACHE_FILE = 'usage.json';
-const LEGACY_USAGE_CACHE = '.statusline-usage.json';
-const USAGE_JOB = 'usage';
-
-/* ---------------------------------------------------------------------------
- * Estimator calibration
- * ----------------------------------------------------------------------------
- * Every render that has BOTH the server's figure and the local estimate can
- * measure how wrong the estimate is, and that ratio is worth keeping: it is
- * exactly what the estimate needs the next time the server's figure is missing.
- *
- *   k = serverPercent / estimatedPercent
- *
- * This is deliberately a learned constant rather than a hand-tuned one. The
- * estimate's error is the product of several unknowns at once -- whether the
- * server normalises `weekly_scoped` against the Fable allowance or against the
- * whole weekly limit, how a Fable dollar maps to limit units against a Sonnet
- * dollar, and the model mix and reasoning effort this particular account
- * actually runs at. Guessing any of them wrong bakes in a permanent bias;
- * measuring their combined effect gets all of them at once and re-measures
- * whenever the account's habits change.
- *
- * Smoothed rather than replaced, because a single sample carries the noise of
- * whatever the ledger happened to miss (work on another machine, a session
- * started before install). Persisted in the ledger, which is already read and
- * written once per render, so it costs no extra file I/O.
- * ------------------------------------------------------------------------ */
-
-// Weight of the newest observation. Low enough that one bad sample cannot move
-// the bar much, high enough to converge within an hour of renders.
-const CALIB_ALPHA = 0.25;
-
-// Both percentages must be at least this large before their ratio means
-// anything. At 0.4% against 0.3% the quotient is dominated by rounding, and a
-// ratio learned there would be nonsense carried for the rest of the window.
-const CALIB_MIN_PCT = 2;
-
-// Hard bounds. A correction outside these is not a calibration, it is a bug or
-// a schema change, and clamping keeps the fallback merely wrong rather than
-// absurd.
-const CALIB_MIN_K = 0.2;
-const CALIB_MAX_K = 5;
 
 /* ---------------------------------------------------------------------------
  * Git. At most one subprocess per GIT_CACHE_MS, and only when we are actually
@@ -305,9 +184,6 @@ const GIT_TIMEOUT_MS = 800;
 // so a busy turn fires renders far faster than a working tree actually changes;
 // see cachedGitState(). Set to 0 to spawn git on every render.
 const GIT_CACHE_MS = 3000;
-
-// Background `git fetch` debounce, per branch. Matches the reference.
-const FETCH_DEBOUNCE_SECONDS = 600;
 
 // Set CC_STATUSLINE_NOGIT=1 to skip the git subprocess entirely.
 const GIT_ENABLED = process.env.CC_STATUSLINE_NOGIT !== '1';
@@ -492,9 +368,8 @@ function claudeDir() {
  * Everything this script keeps lives under <config>/statusline/, in one file
  * per WRITER rather than one file per fact:
  *
- *   state.json   installer-owned: the install hashes plus the two opt-ins
+ *   state.json   installer-owned: the install hashes (never read here)
  *   jobs.json    render-owned: when each background job last fired
- *   usage.json   written only by the --usage-refresh child
  *   rtk.json     written only by the --rtk-refresh child
  *
  * Grouping by writer is what makes one file per group safe. No two processes
@@ -502,25 +377,18 @@ function claudeDir() {
  * unrelated update, and each write still lands atomically through tmp+rename.
  * The temp files that rename leaves behind when a render is killed mid-write
  * are reclaimed by sweepStateTemp(); see the block above it.
- * The three background jobs share jobs.json because only the render process
+ * The background jobs share jobs.json because only the render process
  * ever stamps them -- and two concurrent renders racing there cost at most one
  * extra spawn, which is what a debounce is allowed to get wrong.
  *
  * Before this, the same state was eight dotfiles directly under <config>. Every
  * reader below falls back to its old path when the new one is absent, so a
- * statusline that self-updates before install.js is re-run keeps its opt-ins
- * and its cached figures. The installer migrates the files on its next run, and
+ * statusline copied in before install.js is re-run keeps its cached figures. The installer migrates the files on its next run, and
  * once the new file exists the fallback is never consulted again.
  * ------------------------------------------------------------------------ */
 
 const STATE_DIR = 'statusline';
-const STATE_FILE = 'state.json';
 const JOBS_FILE = 'jobs.json';
-
-// The pre-consolidation layout, kept only so an upgrade loses nothing.
-const LEGACY_MANIFEST = '.statusline-manifest.json';
-const LEGACY_AUTOUPDATE = '.statusline-autoupdate';
-const LEGACY_USAGE_FLAG = '.statusline-usage';
 
 // Nothing here is ever this big. A file that is has been replaced by something
 // that is not ours, and reading it into memory is the wrong move either way.
@@ -635,49 +503,12 @@ function sweepStateTemp() {
  * Read a cache that may still be at its old path.
  *
  * Costs one extra lstat only while the new file is missing -- which is the
- * window between a self-update and the next refresh, and nothing at all after
+ * window between an upgrade and the next refresh, and nothing at all after
  * that. Ordering matters: the new path wins, so a stale legacy file left behind
  * by a partial uninstall can never override a live measurement.
  */
 function readJsonWithLegacy(file, legacyName, maxBytes) {
   return readJsonFile(file, maxBytes) || readJsonFile(path.join(claudeDir(), legacyName), maxBytes);
-}
-
-/**
- * Installer-written state: `{ files, repo, ref, autoUpdate, usage }`.
- *
- * Memoised. An installer cannot run to completion inside the lifetime of one
- * render, and three separate call sites ask -- the usage gate, the self-update
- * gate, and the updater itself.
- */
-let stateMemo;
-function readState() {
-  if (stateMemo === undefined) stateMemo = readJsonFile(statePath(STATE_FILE)) || legacyState() || {};
-  return stateMemo;
-}
-
-/**
- * The old layout rebuilt into the shape readState() returns: a manifest file
- * plus two flag files whose mere existence was the value.
- *
- * Returns null when none of the three is present, so a fresh install with no
- * state at all is not mistaken for one that opted out of everything.
- */
-function legacyState() {
-  const dir = claudeDir();
-  const present = (name) => {
-    try {
-      return fs.statSync(path.join(dir, name), { throwIfNoEntry: false }) !== undefined;
-    } catch {
-      return false;
-    }
-  };
-
-  const manifest = readJsonFile(path.join(dir, LEGACY_MANIFEST));
-  const autoUpdate = present(LEGACY_AUTOUPDATE);
-  const usage = present(LEGACY_USAGE_FLAG);
-  if (!manifest && !autoUpdate && !usage) return null;
-  return { ...(manifest || {}), autoUpdate, usage };
 }
 
 /**
@@ -696,14 +527,14 @@ function readJobs() {
  * Is `job` due? Stamps it and returns true when it is, false when the interval
  * has not elapsed.
  *
- * Every background job -- the self-updater, the usage refresh, the RTK
- * measurement, the temp sweep -- wants exactly this, and they want it to behave
+ * Every background job -- the RTK measurement and the temp sweep -- wants
+ * exactly this, and they want it to behave
  * IDENTICALLY. The stamp is written BEFORE the caller does its work, never
  * after: two renders can overlap inside the 300ms debounce, and a job that
  * fails must still wait out its interval rather than re-arming on every render
  * for the rest of it.
  *
- * @param job the key in jobs.json: 'update' | 'usage' | 'rtk' | 'sweep'
+ * @param job the key in jobs.json: 'rtk' | 'sweep'
  */
 function claimJob(job, intervalMs) {
   const jobs = readJobs();
@@ -727,7 +558,7 @@ function claimJob(job, intervalMs) {
  * Never throws, and is only ever called after stdout has been written, so
  * nothing here can delay or disturb a frame.
  *
- * @param job one of 'update' | 'usage' | 'rtk', the key in jobs.json
+ * @param job 'rtk', the key in jobs.json
  * @param cwd optional working directory for the child; inherited when absent.
  */
 function spawnDebounced(job, intervalMs, flag, cwd) {
@@ -991,58 +822,6 @@ function gitStatus(cwd) {
   }
 
   return out;
-}
-
-/**
- * Kick off a detached `git fetch` so ahead/behind counts stay meaningful.
- *
- * Deliberately narrow, matching the reference: only repos that have a `local/`
- * directory opt in, and at most once per 600s per branch. A fetch on every
- * render would hammer the remote and stall on any repo behind a slow network.
- *
- * The timestamp is stamped BEFORE spawning, so a fetch that fails still
- * debounces -- otherwise a broken remote means a fetch attempt every render.
- */
-function maybeBackgroundFetch(repoRoot, branch, nowSeconds) {
-  try {
-    const localDir = path.join(repoRoot, 'local');
-    // lstat, not stat: a repo that ships `local` as a symlink or junction must
-    // not trick this into writing the lock file somewhere outside the repo.
-    if (!fs.lstatSync(localDir, { throwIfNoEntry: false })?.isDirectory()) return;
-
-    const lockPath = path.join(localDir, '.fetch-lock');
-
-    // TSV: "<branch>\t<epoch seconds>" per line.
-    const entries = new Map();
-    try {
-      for (const line of fs.readFileSync(lockPath, 'utf8').split('\n')) {
-        const tab = line.indexOf('\t');
-        if (tab > 0) entries.set(line.slice(0, tab), num(line.slice(tab + 1)) ?? 0);
-      }
-    } catch {
-      /* first run for this repo */
-    }
-
-    const last = entries.get(branch);
-    if (last && nowSeconds - last <= FETCH_DEBOUNCE_SECONDS) return;
-
-    entries.set(branch, nowSeconds);
-    const tmp = `${lockPath}.${process.pid}.tmp`;
-    const body = [...entries].map(([b, t]) => `${b}\t${t}`).join('\n') + '\n';
-    fs.writeFileSync(tmp, body, 'utf8');
-    fs.renameSync(tmp, lockPath);
-
-    const { spawn } = require('child_process');
-    const child = spawn('git', ['--no-optional-locks', 'fetch', '--quiet', '--prune'], {
-      cwd: repoRoot,
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    child.unref();   // let this process exit while the fetch continues
-  } catch {
-    /* fetch is best-effort; never let it affect the render */
-  }
 }
 
 /**
@@ -1576,17 +1355,15 @@ function addDay(rec, nowMs, amount, fable) {
  * itself throws -- a field added to one and forgotten in the other is a silent
  * `undefined` reaching a gauge.
  *
- * `scoped` / `weekly` / `snapshotAt` are the usage endpoint's answer and `calib`
- * the correction learned from it. All four stay null while the feature is off,
- * which is what makes fableCell() fall straight back to the behaviour it had
- * before the endpoint existed.
+ * `calib` is a Fable-estimate correction an earlier (networked) build may have
+ * learned and left in the ledger. The static build reads it, never updates it.
  */
 function emptyTotals(cost, context) {
   return {
     session: cost, day: cost, week: cost, month: cost,
     tokens: null, period: null, periodEnd: null,
     fable: 0, fableWindow: 0,
-    scoped: null, weekly: null, calib: null, snapshotAt: null,
+    calib: null,
     context,
   };
 }
@@ -1807,50 +1584,9 @@ function updateLedger(d) {
     if (win) totals.period += cost;
   }
 
-  // --- ground truth, and what it teaches the estimator --------------------
-  //
-  // Folded into the ledger round-trip rather than done in fableCell(), for two
-  // reasons: the correction has to be PERSISTED to be worth learning, and this
-  // is the one function that already holds an open, write-tracked store.
-  //
-  // The correction is read back unconditionally, OUTSIDE the feature check: it
-  // is ledger data, not endpoint data, and a render with no snapshot -- offline,
-  // token expired, endpoint switched back off -- is exactly the render that
-  // needs it. Only the LEARNING half depends on the endpoint being on.
-  const prev = num(store.fcal && store.fcal.k);
-  totals.calib = prev;
-
-  if (usageEnabled()) {
-    const snap = readUsageSnapshot();
-    // Kept whether or not the snapshot is still fresh: the refresh gate needs
-    // its AGE to decide, and re-reading the file after the render would be a
-    // second round-trip for something already in hand.
-    totals.snapshotAt = num(snap && snap.at);
-    if (usageFresh(snap, now)) Object.assign(totals, pickUsage(snap, d));
-
-    const truthPct = num(totals.scoped && totals.scoped.percent);
-    // Uncalibrated on purpose: this is the raw estimate whose error is being
-    // measured, so feeding the correction back into it would drive k to 1 and
-    // learn nothing.
-    const rawPct = rawFablePct(d, totals);
-
-    if (truthPct !== null && rawPct !== null &&
-        truthPct >= CALIB_MIN_PCT && rawPct >= CALIB_MIN_PCT) {
-      // Clamp the OBSERVATION before it is blended, not just the result: one
-      // absurd sample would otherwise drag the smoothed value for many renders.
-      const obs = clamp(truthPct / rawPct, CALIB_MIN_K, CALIB_MAX_K);
-      const next = prev === null ? obs : prev * (1 - CALIB_ALPHA) + obs * CALIB_ALPHA;
-      const k = clamp(next, CALIB_MIN_K, CALIB_MAX_K);
-      totals.calib = k;
-      // The bar rounds to whole percent, so a move this small can never change
-      // what is drawn -- and at a 300ms debounce, writing it anyway would mean
-      // a ledger flush on every single render forever.
-      if (prev === null || Math.abs(k - prev) > 0.002) {
-        store.fcal = { k, at: now };
-        dirty = true;
-      }
-    }
-  }
+  // A correction learned by an earlier networked build is ledger data, so it is
+  // still applied. The static build has no server figure to learn from.
+  totals.calib = num(store.fcal && store.fcal.k);
 
   if (dirty) saveLedger(file, store);
   return totals;
@@ -1968,319 +1704,6 @@ function untilReset(resetsAt, nowSeconds) {
 }
 
 /* ---------------------------------------------------------------------------
- * Usage endpoint: render-path half
- * ----------------------------------------------------------------------------
- * Everything here is synchronous, allocation-light, and does no network I/O.
- * See the header block near the top for why the work is split this way.
- * ------------------------------------------------------------------------ */
-
-function usageCachePath() { return statePath(USAGE_CACHE_FILE); }
-
-/**
- * Is the feature switched on? Strictly `true`, never merely truthy: the state
- * file is on disk where anything could have written it, and a request carrying
- * the user's credential is not something a stray value gets to authorise.
- */
-function usageEnabled() {
-  return !USAGE_DISABLED && readState().usage === true;
-}
-
-// Everything the child writes is already sanitised, but the cache is a file in
-// a shared config directory and anything that can write it gets a string into
-// the user's terminal on the next render. So the read side re-checks rather
-// than trusting its own past output -- the same stance readFlagFile() takes.
-const USAGE_CACHE_MAX_BYTES = 64 * 1024;
-
-/**
- * The last snapshot the detached child wrote, or null.
- *
- * Shape is fixed by normalizeUsage() below -- this side never sees the raw
- * response body, so a schema change upstream cannot reach the renderer as
- * anything but a missing field.
- */
-function readUsageSnapshot() {
-  const parsed = readJsonWithLegacy(usageCachePath(), LEGACY_USAGE_CACHE, USAGE_CACHE_MAX_BYTES);
-  return parsed && Array.isArray(parsed.limits) ? parsed : null;
-}
-
-/** Is this snapshot recent enough to be presented as a measurement? */
-function usageFresh(snap, nowMs) {
-  const at = num(snap?.at);
-  // A stamp from the future is a clock that stepped, not a fresh snapshot.
-  return at !== null && nowMs - at >= 0 && nowMs - at <= USAGE_MAX_AGE_MS;
-}
-
-/**
- * The two buckets the bar reads, found in one pass: `{ scoped, weekly }`, keyed
- * to match the fields on the ledger's return value so the caller can assign
- * them straight across.
- *
- * `weekly` is the account-wide `weekly_all` figure. `scoped` is the
- * `weekly_scoped` bucket belonging to the model THIS render is for, and the two
- * ends write that model's name differently: the server sends a FAMILY
- * ("Fable"), the payload a full display string ("Claude Fable 5") plus an id
- * ("claude-fable-5"). So the match is the server's first word appearing
- * anywhere in either payload field, case-insensitively -- equality would miss
- * every real pairing, and matching the payload's words against the server would
- * make "Claude" match a scope named "Claude Code".
- *
- * Deliberately not gated on isFableModel(): the endpoint scopes by model, and
- * if the account ever gets a scoped bucket for something else, the cell should
- * report that too rather than staying blank because of a hard-coded name.
- */
-function pickUsage(snap, d) {
-  const name = `${String(d?.model?.display_name ?? '')} ${String(d?.model?.id ?? '')}`.toLowerCase();
-  const out = { scoped: null, weekly: null };
-
-  for (const l of Array.isArray(snap?.limits) ? snap.limits : []) {
-    if (!l) continue;
-    if (l.kind === 'weekly_all') {
-      if (!out.weekly) out.weekly = l;   // first wins; duplicates are not ours
-      continue;
-    }
-    if (out.scoped || l.kind !== 'weekly_scoped' || typeof l.model !== 'string') continue;
-    const family = l.model.trim().split(/\s+/)[0];
-    if (family && name.includes(family.toLowerCase())) out.scoped = l;
-  }
-
-  return out;
-}
-
-/** A model name that arrived over the network, reduced to something safe to
- *  print. Shared by the cache writer and the renderer so the two can never
- *  disagree about what "sanitised" means. */
-function modelLabel(raw) {
-  return typeof raw === 'string' ? raw.replace(/[^\w .+-]/g, '').trim().slice(0, 24) : '';
-}
-
-/**
- * Is a refresh worth making a request for, on THIS model?
- *
- * The endpoint answers for the whole account, but the bar only draws a figure
- * for a model that has a scoped bucket. Polling every 90s while on a model that
- * has none is traffic bought for nothing, so the full cadence is reserved for
- * renders that can actually use the answer.
- *
- * Standing down entirely would be a trap, though: a model gets a scoped bucket
- * by appearing in the response, and a gate that only refreshes for models
- * already known to have one could never discover the first. Hence the two
- * escape hatches below -- with no snapshot at all, and once an hour after that,
- * the request goes out regardless of model. That is enough to find a bucket
- * Anthropic adds later, at roughly 1/40th the traffic of the full cadence.
- *
- * @param t the ledger round-trip's return value, for the snapshot it already read
- */
-function usageWorthRefreshing(d, t) {
-  const at = num(t?.snapshotAt);
-  if (at === null) return true;                          // nothing cached yet
-  if (Date.now() - at > USAGE_MAX_AGE_MS) return true;   // slow rediscovery
-  // A fresh snapshot exists: only keep it fresh if this model reads from it.
-  // isFableModel covers the case where the bar would fall back to the estimate,
-  // which is calibrated from exactly these responses.
-  return t?.scoped != null || isFableModel(d);
-}
-
-/**
- * Kick off a detached refresh if the marker has aged past the TTL.
- *
- * Called only AFTER stdout has been written, so even the spawn cannot delay a
- * frame. Never throws: a status bar that fails because a usage figure could not
- * be refreshed would be a strictly worse product than one showing an estimate.
- */
-function maybeRefreshUsage(d, t) {
-  try {
-    if (!usageEnabled() || !usageWorthRefreshing(d, t)) return;
-    spawnDebounced(USAGE_JOB, USAGE_TTL_MS, '--usage-refresh');
-  } catch {
-    /* best effort, always */
-  }
-}
-
-/* ---------------------------------------------------------------------------
- * Usage endpoint: detached-child half
- * ----------------------------------------------------------------------------
- * Nothing below runs on the render path. It may take as long as it likes, and
- * every failure mode is "leave the previous cache alone".
- * ------------------------------------------------------------------------ */
-
-/** Pull the OAuth access token out of a credentials blob, or null. */
-function tokenFrom(blob) {
-  const tok = blob?.claudeAiOauth?.accessToken;
-  // Printable ASCII, no spaces: this value goes into an HTTP header, and the
-  // charset check is what makes header injection impossible rather than
-  // merely unlikely.
-  return typeof tok === 'string' && /^[\x21-\x7e]{20,4096}$/.test(tok) ? tok : null;
-}
-
-/**
- * The live OAuth access token, or null.
- *
- * Two stores, because Claude Code uses two:
- *
- *   Windows / Linux   <config>/.credentials.json, plain JSON on disk.
- *   macOS             the login Keychain, under "Claude Code-credentials".
- *                     `security find-generic-password -w` is the only way in,
- *                     and the FIRST call raises a Keychain prompt naming
- *                     /usr/bin/security. Answer "Always Allow" once and it
- *                     never appears again. That prompt is exactly why this
- *                     runs in the detached child and never on the render path:
- *                     a blocking dialog here would freeze the status bar.
- *
- * The Keychain is consulted only when CLAUDE_CONFIG_DIR is unset. A caller that
- * pointed us at a specific config directory means the credentials in THAT
- * directory -- honouring that is what keeps the test suite (and anyone running
- * a sandboxed config) from reaching the real account.
- *
- * The token is returned, used once, and never stored, logged or written to the
- * cache. Nothing else in this file ever sees it.
- */
-function readOauthToken() {
-  try {
-    const file = path.join(claudeDir(), '.credentials.json');
-    // lstat, not stat: refuse a symlink pointing somewhere we did not intend to
-    // read, on the same terms as the plugin flag files.
-    const st = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (st && st.isFile() && !st.isSymbolicLink() && st.size <= 64 * 1024) {
-      const tok = tokenFrom(JSON.parse(fs.readFileSync(file, 'utf8')));
-      if (tok) return tok;
-    }
-  } catch {
-    /* fall through to the platform store */
-  }
-
-  if (process.platform === 'darwin' && !process.env.CLAUDE_CONFIG_DIR) {
-    try {
-      const res = require('child_process').spawnSync(
-        '/usr/bin/security',
-        ['find-generic-password', '-s', 'Claude Code-credentials', '-w'],
-        { encoding: 'utf8', timeout: 30000 }
-      );
-      if (res && !res.error && res.status === 0 && typeof res.stdout === 'string') {
-        return tokenFrom(JSON.parse(res.stdout));
-      }
-    } catch {
-      /* no Keychain entry, or the user declined the prompt */
-    }
-  }
-
-  return null;
-}
-
-/** GET the usage endpoint. Resolves the parsed body, or null on any failure. */
-function fetchUsage(token) {
-  return new Promise((resolve) => {
-    let req;
-    try {
-      req = require('https').request(
-        {
-          host: USAGE_HOST,
-          port: 443,
-          path: USAGE_PATH,
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'anthropic-beta': USAGE_BETA,
-            Accept: 'application/json',
-            'User-Agent': 'claude-statusline',
-          },
-        },
-        (res) => {
-          // Redirects are deliberately NOT followed. This request carries a
-          // bearer token; following a 302 would hand that credential to
-          // whatever host the redirect names. The self-updater follows
-          // redirects because it sends no credential at all -- the two are not
-          // comparable and must not share a fetch helper.
-          if (res.statusCode !== 200) { res.resume(); return resolve(null); }
-
-          const chunks = [];
-          let total = 0;
-          res.on('data', (c) => {
-            total += c.length;
-            if (total > USAGE_MAX_BYTES) { res.destroy(); return resolve(null); }
-            chunks.push(c);
-          });
-          res.on('end', () => {
-            try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-            catch { resolve(null); }
-          });
-          res.on('error', () => resolve(null));
-        }
-      );
-    } catch {
-      return resolve(null);
-    }
-    req.setTimeout(USAGE_TIMEOUT_MS, () => req.destroy());
-    req.on('error', () => resolve(null));
-    req.end();
-  });
-}
-
-const USAGE_SEVERITIES = new Set(['normal', 'warning', 'critical', 'exceeded']);
-
-/**
- * Reduce the response to the few fields the bar draws, sanitised.
- *
- * Two jobs. The obvious one is size: the real body carries a dozen null
- * codenamed buckets, promotional flags and a support-article URL, none of which
- * the bar reads. The important one is TRUST -- every value here reaches a
- * terminal on the next render, so the model name is stripped to a safe charset
- * and clipped, severity is whitelisted rather than passed through, and percent
- * is clamped. Nothing from the network is written to the cache unfiltered.
- *
- * @returns a snapshot, or null when the body carries no usable limit at all
- */
-function normalizeUsage(body) {
-  const limits = [];
-  for (const e of Array.isArray(body?.limits) ? body.limits : []) {
-    if (!e || typeof e !== 'object') continue;
-    const pct = num(e.percent);
-    if (pct === null) continue;
-
-    const kind = typeof e.kind === 'string' ? e.kind.replace(/[^a-z_]/gi, '').slice(0, 32) : '';
-    if (!kind) continue;
-
-    const sev = typeof e.severity === 'string' ? e.severity.toLowerCase().replace(/[^a-z]/g, '') : '';
-    // `resets_at` is an ISO 8601 string here, unlike the payload's epoch
-    // seconds. Stored as seconds so it matches everything else in this file.
-    const resets = typeof e.resets_at === 'string' ? Date.parse(e.resets_at) : NaN;
-    const model = modelLabel(e?.scope?.model?.display_name);
-
-    limits.push({
-      kind,
-      percent: clamp(pct, 0, 100),
-      severity: USAGE_SEVERITIES.has(sev) ? sev : 'normal',
-      model: model || null,
-      resets: Number.isFinite(resets) ? Math.floor(resets / 1000) : null,
-    });
-
-    if (limits.length >= 16) break;   // a response with more than this is not ours
-  }
-
-  return limits.length ? { v: 1, at: Date.now(), limits } : null;
-}
-
-/**
- * Detached-child half: fetch the account's figures and write them to the cache.
- *
- * Named for what it does rather than for the feature it belongs to, so it
- * cannot be mistaken at a glance for maybeRefreshUsage() -- the render-path
- * trigger that spawns it. This is the end that makes the network request.
- *
- * Prints nothing, and its exit code is discarded.
- */
-async function cacheUsageSnapshot() {
-  if (!usageEnabled()) return;
-
-  const token = readOauthToken();
-  if (!token) return;
-
-  const snap = normalizeUsage(await fetchUsage(token));
-  if (!snap) return;   // a failed refresh leaves the previous snapshot in place
-
-  writeJsonFile(usageCachePath(), snap);
-}
-
-/* ---------------------------------------------------------------------------
  * RTK savings badge
  * ----------------------------------------------------------------------------
  * RTK (Rust Token Killer) proxies dev commands through filters and records how
@@ -2289,7 +1712,7 @@ async function cacheUsageSnapshot() {
  * process spawn costing ~50ms -- an order of magnitude more than the whole
  * render budget, and unaffordable on the hot path.
  *
- * So this borrows the usage endpoint's split. A detached child runs the command
+ * So the work is split. A detached child runs the command
  * and writes a cache; the render only ever reads that cache, and draws nothing
  * at all until the first measurement lands.
  *
@@ -2586,14 +2009,8 @@ function lineRepo(d, ledger, nowSeconds, maxWidth) {
       if (st.behind) parts.push(cyan(GLYPH.behind + st.behind));
 
       gitText = parts.join(' ');
-
-      // Ahead/behind are only as fresh as the last fetch. Refresh in the
-      // background so the numbers keep meaning something, without ever
-      // blocking this render.
-      if (!st.detached) {
-        const root = cached ? ledger.gitRoot : findRepoRoot(cwd);
-        if (root) maybeBackgroundFetch(root, st.branch, nowSeconds);
-      }
+      // Ahead/behind are as fresh as the user's own last fetch: the static
+      // build never runs `git fetch`.
     }
   }
 
@@ -2792,16 +2209,11 @@ function tokenRateCell(sessionCost, tokens) {
  * residual error is what the calibration constant measures and removes -- see
  * the calibration block in updateLedger(). This function stays deliberately
  * UNcorrected so it can serve as the thing being measured.
- *
- * The weekly percentage comes from the payload when there is one and from the
- * usage snapshot otherwise, which is what lets the cell survive the opening
- * stretch of a session: `rate_limits` is absent until the first API response
- * lands, and the snapshot is not.
  */
 function rawFablePct(d, t) {
   const spent = num(t?.fable);
   const windowSpend = num(t?.fableWindow);
-  const weekPct = num(d?.rate_limits?.seven_day?.used_percentage) ?? num(t?.weekly?.percent);
+  const weekPct = num(d?.rate_limits?.seven_day?.used_percentage);
   if (spent === null || spent < 0) return null;
   if (weekPct === null || windowSpend === null || windowSpend <= 0) return null;
 
@@ -2815,57 +2227,16 @@ function rawFablePct(d, t) {
 }
 
 /**
- * Colour for a server-reported figure.
+ * The Fable weekly allowance, spent, as a local estimate: "Fable ~42%".
  *
- * `severity` is the server's own read on the same number and it knows things
- * the percentage does not -- a soft cap being approached, a bucket already
- * refused -- so it can only ever make the cell MORE alarming, never less. A
- * "normal" severity at 95% still renders red.
- */
-function severityColor(severity, pct) {
-  if (severity === 'critical' || severity === 'exceeded') return red;
-  const base = pctColor(pct);
-  if (severity === 'warning' && base === green) return yellow;
-  return base;
-}
-
-/**
- * The model-scoped weekly allowance, spent: "Fable 42%", or "Fable ~42%" when
- * the number is the local estimate rather than the server's own.
+ * The local dollar-ratio estimate, corrected by any calibration an earlier
+ * build left in the ledger. Shown only while Fable is the active model -- it is
+ * a pacing gauge for the decision being made right now. The leading "~" marks
+ * it as an estimate, never a measurement.
  *
- * Two sources, in order:
- *
- *   1. The `weekly_scoped` bucket from the usage endpoint. This is a
- *      measurement -- the server's percentage of that model's own allowance --
- *      so when it is present and fresh it simply wins, and it is drawn without
- *      the tilde. It is also not Fable-specific: whatever model the account has
- *      a scoped bucket for is what gets reported, under the server's own name
- *      for it.
- *
- *   2. Failing that, the local dollar-ratio estimate, corrected by whatever
- *      calibration the endpoint has taught it so far. Shown only while Fable is
- *      the active model -- it is a pacing gauge for the decision being made
- *      right now, not a historical statistic, and on any other model it would
- *      be a column of noise. The leading "~" is the whole point of the
- *      distinction: an estimate that looks identical to a measurement is how
- *      you end up trusting it at exactly the wrong moment.
- *
- * No seven-day window and no snapshot (billed plans) -> empty, and the cell
- * collapses.
+ * No seven-day window (billed plans) -> empty, and the cell collapses.
  */
 function fableCell(d, t) {
-  const scoped = t?.scoped;
-  const truth = num(scoped?.percent);
-  if (truth !== null) {
-    const pct = clamp(truth, 0, 100);
-    // The server's own name for the scope, so a rename upstream shows up as a
-    // relabelled cell rather than as a wrong one. Re-sanitised here and not
-    // merely where it was cached: this is the last point before it reaches a
-    // terminal, and it arrived from a file.
-    const label = modelLabel(scoped.model) || 'Scoped';
-    return `${dim(label)} ${severityColor(scoped.severity, pct)(`${Math.round(pct)}%`)}`;
-  }
-
   if (!isFableModel(d)) return '';
 
   const raw = rawFablePct(d, t);
@@ -3083,152 +2454,6 @@ function lineUsage(d, ledger, nowSeconds, maxWidth) {
 }
 
 /* ---------------------------------------------------------------------------
- * Optional self-update
- * ----------------------------------------------------------------------------
- * OFF unless `autoUpdate` is set in <config>/statusline/state.json.
- * `install.js --auto-update` sets it; `--no-auto-update` clears it. When it is
- * off the entire feature costs one field lookup on state already read.
- *
- * When it is present the render path still does no network I/O. It checks the
- * age of a marker file and, at most once a day, spawns a DETACHED child that
- * exits on its own schedule -- the bar is already printed by then.
- *
- * The child refuses to install anything that is not, in order:
- *   1. present in the file hashes recorded at install time,
- *   2. byte-identical to what that install put on disk (else you edited it --
- *      the tunables at the top of this file are meant to be edited, and an
- *      updater that silently reverts them would be a bug, not a feature),
- *   3. over 4 KB and starting with the expected shebang,
- *   4. parseable by `node --check`.
- * Only then does it rename the new file into place.
- * ------------------------------------------------------------------------ */
-
-const UPDATE_REPO = 'GridFlowTech/claude-statusline';
-const UPDATE_FILES = ['statusline.js', 'subagent-statusline.js'];
-const UPDATE_JOB = 'update';
-const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const UPDATE_MIN_BYTES = 4096;
-// Ceiling on any single download. Both scripts are ~40 KB; a response in the
-// megabytes is not this project and must not be buffered into memory.
-const UPDATE_MAX_BYTES = 5 * 1024 * 1024;
-
-/**
- * Render-path half. Synchronous, allocation-free on the common path, and called
- * only after stdout has been written. Must never throw and never block.
- */
-function maybeSelfUpdate() {
-  try {
-    if (readState().autoUpdate !== true) return;
-    spawnDebounced(UPDATE_JOB, UPDATE_INTERVAL_MS, '--self-update');
-  } catch {
-    // An updater that can blank the status bar is worse than a stale statusline.
-  }
-}
-
-/** GET as UTF-8 text, following redirects. Resolves null on any failure. */
-function updateFetch(https, url, redirects) {
-  return new Promise((resolve) => {
-    const req = https.get(
-      url,
-      { headers: { 'User-Agent': 'claude-statusline-selfupdate' } },
-      (res) => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
-          res.resume();
-          const next = new URL(res.headers.location, url).toString();
-          // https only: a redirect must not downgrade the transport the whole
-          // update chain's integrity hangs on.
-          if (!next.startsWith('https://')) return resolve(null);
-          return resolve(updateFetch(https, next, redirects - 1));
-        }
-        if (res.statusCode !== 200) { res.resume(); return resolve(null); }
-        const chunks = [];
-        let total = 0;
-        res.on('data', (c) => {
-          total += c.length;
-          if (total > UPDATE_MAX_BYTES) { res.destroy(); return resolve(null); }
-          chunks.push(c);
-        });
-        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-        res.on('error', () => resolve(null));
-      }
-    );
-    req.setTimeout(15000, () => req.destroy());
-    req.on('error', () => resolve(null));
-  });
-}
-
-/**
- * Detached-child half: fetch, verify, and rename the new files into place.
- *
- * Named for what it does rather than for the feature it belongs to, so it
- * cannot be mistaken at a glance for maybeSelfUpdate() -- the four-line render-
- * path trigger that spawns it. This is the end that overwrites files on disk.
- *
- * Nothing here is on the render path, so it may take as long as it likes. Every
- * failure mode is "leave the installed file alone".
- */
-async function installUpdate() {
-  const https = require('https');
-  const crypto = require('crypto');
-  const { spawnSync } = require('child_process');
-
-  const dir = claudeDir();
-  const sha = (text) => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
-
-  // readState() falls back to the old manifest, so an install that has not been
-  // re-run since the layout changed still has a baseline to compare against.
-  const state = readState();
-  if (!state.files || typeof state.files !== 'object') return;   // no baseline -> no update
-
-  // "owner/name" shape only: the value is interpolated into a URL path, and a
-  // state file written by anything else must not point the fetch elsewhere.
-  const repo = typeof state.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(state.repo)
-    ? state.repo
-    : UPDATE_REPO;
-  const ref = typeof state.ref === 'string' && state.ref ? state.ref : 'main';
-  let changed = false;
-
-  for (const name of UPDATE_FILES) {
-    const dest = path.join(dir, name);
-    const baseline = state.files[name];
-    if (typeof baseline !== 'string') continue;      // not installed by us
-
-    let current;
-    try { current = fs.readFileSync(dest, 'utf8'); } catch { continue; }
-    if (sha(current) !== baseline) continue;         // locally edited -- hands off
-
-    const url = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(ref)}/${name}`;
-    const next = await updateFetch(https, url, 5);
-
-    if (!next || Buffer.byteLength(next, 'utf8') < UPDATE_MIN_BYTES) continue;
-    if (!next.startsWith('#!/usr/bin/env node')) continue;
-    const nextHash = sha(next);
-    if (nextHash === baseline) continue;             // already current
-
-    // Keep the `.js` extension: `node --check` on Node 20+ resolves a module
-    // format from the extension first and fails on anything it does not know.
-    const tmp = `${dest}.update.${process.pid}.js`;
-    try {
-      fs.writeFileSync(tmp, next, 'utf8');
-      const res = spawnSync(process.execPath, ['--check', tmp], { windowsHide: true });
-      if (res.status !== 0) { fs.unlinkSync(tmp); continue; }
-      fs.renameSync(tmp, dest);                      // atomic; a half-written
-      state.files[name] = nextHash;                  // statusline is impossible
-      changed = true;
-    } catch {
-      try { fs.unlinkSync(tmp); } catch { /* best effort */ }
-    }
-  }
-
-  if (!changed) return;
-  // Written to the NEW path even when the baseline came from the old manifest:
-  // an install that self-updates before install.js is re-run migrates itself,
-  // and readState() prefers the new file from then on.
-  state.updatedAt = new Date().toISOString();
-  writeJsonFile(statePath(STATE_FILE), state);   // a stale one costs a no-op pass
-}
-
-/* ---------------------------------------------------------------------------
  * Main
  * ------------------------------------------------------------------------ */
 
@@ -3288,24 +2513,15 @@ function main() {
   process.stdout.write(printable.join('\n') + '\n');
 
   // Strictly after the write, so nothing here can delay a single frame.
-  maybeSelfUpdate();
-  maybeRefreshUsage(data, ledger);
   maybeRefreshRtk(data);
   sweepStateTemp();
 }
 
-// The flag strings are an INTERFACE, not an implementation detail: an already
-// installed copy spawns these exact arguments, so renaming one would break a
-// child spawned from a half-updated file. They stay put even when the functions
-// behind them are renamed.
-if (process.argv.includes('--self-update')) {
-  // Detached child spawned by maybeSelfUpdate(). Never reads stdin, never
-  // prints, and its exit code is discarded.
-  installUpdate().catch(() => {});
-} else if (process.argv.includes('--usage-refresh')) {
-  // Detached child spawned by maybeRefreshUsage(). Same contract: no stdin, no
-  // stdout, exit code discarded.
-  cacheUsageSnapshot().catch(() => {});
+// `--self-update` and `--usage-refresh` belonged to the networked build. A
+// copy of that build may still spawn them against this file after a downgrade,
+// so they are accepted and do nothing: no stdin, no stdout, no network.
+if (process.argv.includes('--self-update') || process.argv.includes('--usage-refresh')) {
+  /* removed in the static build */
 } else if (process.argv.includes('--rtk-refresh')) {
   // Detached child spawned by maybeRefreshRtk(), started in the project
   // directory it is measuring. Same contract: no stdin, no stdout.

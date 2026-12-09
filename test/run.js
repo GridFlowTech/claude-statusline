@@ -679,14 +679,12 @@ check('a Fable delta lands in the bucket, not on the whole session', () => {
   assert(today[1] === 6, `only the 6 spent under Fable is Fable's, got ${today[1]}`);
 });
 
-/* --- the OAuth usage endpoint -------------------------------------------- */
+/* --- the (removed) OAuth usage endpoint ---------------------------------- */
 
-// The feature is opt-in via a flag file and refreshes in a DETACHED child, so
-// every case here seeds the cache by hand and stamps the debounce marker fresh.
-// Nothing in this suite may reach the network: the marker suppresses the spawn,
-// and the child would find no credentials in a sandbox anyway -- statusline.js
-// consults the macOS Keychain only when CLAUDE_CONFIG_DIR is unset, which it
-// never is here.
+// STATIC BUILD: the usage endpoint is gone. These cases seed what the networked
+// build would have left on disk -- an opt-in, a cached snapshot, a learned
+// correction -- and prove the static build fetches nothing and trusts no
+// snapshot, while still applying a correction already in the ledger.
 const USAGE_CACHE = 'usage.json';
 
 // $10 spent in the window, $4 of it on Fable -> a 40% share. Against a 20%
@@ -757,82 +755,6 @@ check('the flag is required before anything is fetched', () => {
   assert(jobStamp(dir, 'usage') === undefined, 'a render with no opt-in armed the refresh');
 });
 
-check('the flag arms exactly one refresh per TTL', () => {
-  const id = '00000000-0000-4000-8000-0000000000e3';
-  const dir = usageSandbox(id, { marker: false });
-  run(MAIN, fablePayload(id), { configDir: dir });
-  assert(jobStamp(dir, 'usage') !== undefined, 'the opt-in did not arm a refresh');
-
-  // Stamped before the spawn, so the second render inside the TTL stands down.
-  const first = jobStamp(dir, 'usage');
-  run(MAIN, fablePayload(id), { configDir: dir });
-  assert(jobStamp(dir, 'usage') === first, 'the stamp moved inside the TTL');
-});
-
-// --- the refresh gate. The endpoint answers for the whole account, but only a
-// model with a scoped bucket has anything to draw from it, so the full 90s
-// cadence is reserved for renders that can use the answer.
-
-const armed = (dir) => jobStamp(dir, 'usage') !== undefined;
-
-check('a model with nothing to show does not poll at the full cadence', () => {
-  const id = '00000000-0000-4000-8000-0000000000f1';
-  const dir = usageSandbox(id, { limits: usageLimits(8, 'normal', 'Fable'), marker: false });
-  run(MAIN, fablePayload(id, { model: { display_name: 'Opus 5' } }), { configDir: dir });
-  assert(!armed(dir), 'Opus polled the endpoint for a Fable-only snapshot');
-});
-
-check('a model that DOES have a scoped bucket keeps it fresh', () => {
-  const id = '00000000-0000-4000-8000-0000000000f2';
-  const dir = usageSandbox(id, { limits: usageLimits(3, 'normal', 'Opus'), marker: false });
-  run(MAIN, fablePayload(id, { model: { display_name: 'Opus 5', id: 'claude-opus-5' } }), { configDir: dir });
-  assert(armed(dir), 'a model with its own bucket stopped refreshing it');
-});
-
-check('Fable keeps refreshing even with no bucket cached yet', () => {
-  const id = '00000000-0000-4000-8000-0000000000f3';
-  // Its estimate is calibrated from these very responses, so the request is
-  // worth making whether or not a scoped bucket has turned up.
-  const dir = usageSandbox(id, { limits: [{ kind: 'weekly_all', percent: 20, severity: 'normal', model: null, resets: null }], marker: false });
-  run(MAIN, fablePayload(id), { configDir: dir });
-  assert(armed(dir), 'Fable stopped refreshing');
-});
-
-check('with nothing cached at all, any model bootstraps once', () => {
-  const id = '00000000-0000-4000-8000-0000000000f4';
-  // A model earns a bucket by appearing in a response, so a gate that only ran
-  // for models already known to have one could never discover the first.
-  const dir = usageSandbox(id, { marker: false });
-  run(MAIN, fablePayload(id, { model: { display_name: 'Opus 5' } }), { configDir: dir });
-  assert(armed(dir), 'no snapshot and no bootstrap: the gate can never open');
-});
-
-check('past the freshness horizon any model retries, about once an hour', () => {
-  const id = '00000000-0000-4000-8000-0000000000f5';
-  const dir = usageSandbox(id, {
-    limits: usageLimits(8, 'normal', 'Fable'), ageMs: 2 * 3600 * 1000, marker: false,
-  });
-  run(MAIN, fablePayload(id, { model: { display_name: 'Opus 5' } }), { configDir: dir });
-  assert(armed(dir), 'a snapshot past the horizon was never retried');
-});
-
-check('a fresh snapshot replaces the estimate and drops the tilde', () => {
-  const id = '00000000-0000-4000-8000-0000000000e4';
-  const dir = usageSandbox(id, { limits: usageLimits(8) });
-  const r = run(MAIN, fablePayload(id), { configDir: dir });
-  assertMatch(r.stdout, 'Fable 8%', 'server figure');
-  assertNotMatch(r.stdout, 'Fable ~', 'a measurement must not be drawn as an estimate');
-});
-
-check('the server figure teaches the estimator its own error', () => {
-  const id = '00000000-0000-4000-8000-0000000000e5';
-  const dir = usageSandbox(id, { limits: usageLimits(8) });
-  run(MAIN, fablePayload(id), { configDir: dir });
-  // 8 observed against 16 estimated. First sample, so it is taken whole.
-  const k = readLedger(dir).fcal.k;
-  assert(Math.abs(k - 0.5) < 1e-9, `expected k=0.5, got ${k}`);
-});
-
 check('a stale snapshot falls back to the CALIBRATED estimate', () => {
   const id = '00000000-0000-4000-8000-0000000000e6';
   // Two hours old: past the one-hour horizon, so it is no longer a measurement.
@@ -858,15 +780,6 @@ check('a scoped bucket for another model is not claimed by this one', () => {
   assertNotMatch(r.stdout, ' 8%', 'a Fable bucket was attributed to Opus');
 });
 
-check('the scope is matched by family, not by exact name', () => {
-  const id = '00000000-0000-4000-8000-0000000000e9';
-  const dir = usageSandbox(id, { limits: usageLimits(3, 'normal', 'Opus') });
-  const r = run(MAIN, fablePayload(id, {
-    model: { display_name: 'Claude Opus 5 (1M context)', id: 'claude-opus-5' },
-  }), { configDir: dir });
-  assertMatch(r.stdout, 'Opus 3%', 'server name "Opus" against a full display string');
-});
-
 check('the shipped sources contain no CR bytes', () => {
   // .gitattributes pins every source file to LF and explains why: these
   // scripts assert they carry no raw control bytes, and the transcript reader
@@ -886,29 +799,6 @@ check('the shipped sources contain no CR bytes', () => {
     assert(count === 0,
       `${path.basename(file)} carries ${count} CR byte(s); .gitattributes pins it to LF`);
   }
-});
-
-check('severity can only make the cell more alarming, never less', () => {
-  const id = '00000000-0000-4000-8000-0000000000ea';
-  const dir = usageSandbox(id, { limits: usageLimits(3, 'critical') });
-  const r = run(MAIN, fablePayload(id), { configDir: dir, env: { NO_COLOR: '' } });
-  // Raw control bytes are banned from source here (see .gitattributes), so the
-  // escape is built rather than typed.
-  assertMatch(r.stdout, `${String.fromCharCode(27)}[38;5;203m3%`,
-    '3% is green by threshold; critical must override it');
-});
-
-check('a cached model name cannot smuggle escape sequences into the terminal', () => {
-  const id = '00000000-0000-4000-8000-0000000000eb';
-  // The cache lives in a shared config dir, so its contents are untrusted on
-  // the way back in. The family word stays clean so the scope still MATCHES --
-  // what is under test is that the label is sanitised, not that a hostile name
-  // is rejected outright.
-  const ESC = String.fromCharCode(27);
-  const dir = usageSandbox(id, { limits: usageLimits(8, 'normal', `Fable ${ESC}[31mX`) });
-  const r = run(MAIN, fablePayload(id), { configDir: dir });
-  assert(!r.stdout.includes(ESC), `an escape reached stdout: ${JSON.stringify(r.stdout)}`);
-  assertMatch(r.stdout, '8%', 'the figure itself still renders');
 });
 
 check('an oversized or corrupt cache is ignored, not fatal', () => {
@@ -1702,16 +1592,55 @@ check('state.json records the sha256 of what was installed', () => {
   assert(state.ref === 'main', `unexpected ref ${state.ref}`);
 });
 
-check('auto-update is off unless asked for, and can be turned back off', () => {
+check('--sha256 with the right hashes installs and says so', () => {
   const dir = sandboxPath();
-  installer(['--dir', dir, '--local']);
-  assert(readStateFile(dir, 'state.json').autoUpdate === false, 'must be off by default');
+  const r = installer([
+    '--dir', dir, '--local',
+    '--sha256', `statusline.js=${sha256(fs.readFileSync(MAIN, 'utf8'))}`,
+    '--sha256', `subagent-statusline.js=${sha256(fs.readFileSync(SUB, 'utf8')).toUpperCase()}`,
+  ]);
+  assert(r.status === 0, `exit ${r.status}\n${r.stderr}`);
+  assertMatch(r.stdout, 'pinned   statusline.js', 'main pin reported');
+  assertMatch(r.stdout, 'pinned   subagent-statusline.js', 'subagent pin reported (upper-case hex accepted)');
+  assert(exists(dir, 'statusline.js'), 'statusline.js');
+});
 
-  installer(['--dir', dir, '--local', '--auto-update']);
-  assert(readStateFile(dir, 'state.json').autoUpdate === true, '--auto-update did not set it');
+check('--sha256 mismatch aborts before anything is written', () => {
+  const dir = sandbox();
+  const file = path.join(dir, 'settings.json');
+  fs.writeFileSync(file, '{"model":"opus"}');
+  const r = installer(['--dir', dir, '--local', '--sha256', `subagent-statusline.js=${'0'.repeat(64)}`]);
+  assert(r.status === 1, `exit ${r.status}`);
+  assertMatch(r.stderr, 'subagent-statusline.js sha256 mismatch', 'names the file');
+  assertMatch(r.stderr, 'Nothing was written', 'says nothing was written');
+  assert(!exists(dir, 'statusline.js'), 'the UNpinned-but-good file was written before the abort');
+  assert(!exists(dir, 'subagent-statusline.js'), 'the mismatched file was written');
+  assert(!exists(dir, 'settings.json.bak'), 'a settings backup was taken before the abort');
+  assert(fs.readFileSync(file, 'utf8') === '{"model":"opus"}', 'settings.json was modified');
+});
 
-  installer(['--dir', dir, '--local', '--no-auto-update']);
-  assert(readStateFile(dir, 'state.json').autoUpdate === false, '--no-auto-update did not clear it');
+check('--sha256 mismatch also fails a dry run', () => {
+  const r = installer(['--dir', sandboxPath(), '--local', '--dry-run', '--sha256', `statusline.js=${'a'.repeat(64)}`]);
+  assert(r.status === 1, `exit ${r.status}`);
+  assertMatch(r.stderr, 'statusline.js sha256 mismatch', 'dry run checks pins');
+});
+
+check('--sha256 rejects malformed values, unknown names and unused pins', () => {
+  const bad = installer(['--dir', sandboxPath(), '--local', '--sha256', 'statusline.js=abc']);
+  assert(bad.status === 1, `malformed: exit ${bad.status}`);
+  assertMatch(bad.stderr, '--sha256 wants NAME=HEX', 'malformed text');
+
+  const other = installer(['--dir', sandboxPath(), '--local', '--sha256', `install.js=${'b'.repeat(64)}`]);
+  assert(other.status === 1, `unknown name: exit ${other.status}`);
+  assertMatch(other.stderr, 'unknown file install.js', 'unknown name text');
+
+  // A pin for a file this run skips would silently check nothing.
+  const dir = sandboxPath();
+  const unused = installer(['--dir', dir, '--local', '--main-only',
+    '--sha256', `subagent-statusline.js=${sha256(fs.readFileSync(SUB, 'utf8'))}`]);
+  assert(unused.status === 1, `unused pin: exit ${unused.status}`);
+  assertMatch(unused.stderr, 'which this run does not install', 'unused pin text');
+  assert(!exists(dir, 'statusline.js'), 'installed despite an unused pin');
 });
 
 check('reinstalling over an install is idempotent', () => {
@@ -1844,21 +1773,6 @@ check('a render leaves no update stamp while auto-update is off', () => {
   assert(jobStamp(dir, 'update') === undefined, 'the updater ran while disabled');
 });
 
-check('a render stamps the update job at most once a day', () => {
-  const dir = sandboxPath();
-  installer(['--dir', dir, '--local']);
-  // Dropping the recorded hashes makes the detached child a no-op, so this
-  // case exercises the render-path half without going near the network.
-  patchState(dir, { files: undefined, autoUpdate: true });
-
-  run(path.join(dir, 'statusline.js'), basePayload(), { configDir: dir });
-  const stamp = jobStamp(dir, 'update');
-  assert(stamp !== undefined, 'the job was not stamped');
-
-  run(path.join(dir, 'statusline.js'), basePayload(), { configDir: dir });
-  assert(jobStamp(dir, 'update') === stamp, 're-stamped within the day');
-});
-
 /* --- orphaned temp files ------------------------------------------------- */
 
 /** Age a file so the sweep's minimum-age floor no longer protects it. */
@@ -1943,30 +1857,6 @@ check('a cache at the new path wins over one left at the old', () => {
   assertMatch(rtkRun(dir).stdout, '[RTK:40%|1K]', 'the stale legacy cache won');
 });
 
-check('a legacy usage opt-in still arms the refresh', () => {
-  // No state.json at all: the flag file is the only thing saying it is on.
-  const dir = sandbox();
-  fs.writeFileSync(path.join(dir, '.statusline-usage'), 'on\n', 'utf8');
-  run(MAIN, fablePayload('00000000-0000-4000-8000-0000000000b1'), { configDir: dir });
-  assert(jobStamp(dir, 'usage') !== undefined, 'the legacy flag did not arm a refresh');
-});
-
-check('a legacy auto-update flag and manifest still arm the updater', () => {
-  const dir = sandboxPath();
-  installer(['--dir', dir, '--local']);
-  fs.unlinkSync(statePath(dir, 'state.json'));           // an install that predates it
-  fs.writeFileSync(path.join(dir, '.statusline-autoupdate'), '');
-  // Hashes that match nothing on disk: the child stands down at the baseline
-  // comparison, so this case never reaches the network.
-  fs.writeFileSync(
-    path.join(dir, '.statusline-manifest.json'),
-    JSON.stringify({ files: { 'statusline.js': 'f'.repeat(64) } })
-  );
-
-  run(path.join(dir, 'statusline.js'), basePayload(), { configDir: dir });
-  assert(jobStamp(dir, 'update') !== undefined, 'the legacy flag did not arm the updater');
-});
-
 check('a ledger left at the old path is read, then rewritten at the new one', () => {
   const id = '00000000-0000-4000-8000-0000000000b2';
   const dir = sandbox();
@@ -2001,18 +1891,17 @@ check('installing migrates the old layout and removes it', () => {
     fs.writeFileSync(path.join(dir, name), body, 'utf8');
   }
 
-  // --usage because the opt-in is decided by this run's flags, exactly as it was
-  // when it lived in a file: without it the install would (correctly) turn the
-  // endpoint off and drop the snapshot it had just migrated.
-  installer(['--dir', dir, '--local', '--usage']);
+  // Static build: there is no --usage. The migrated snapshot is account data
+  // that nothing reads any more, so the install deletes it.
+  installer(['--dir', dir, '--local']);
 
   for (const name of Object.keys(legacy)) {
     assert(!exists(dir, name), `${name} survived the migration`);
   }
   assert(exists(dir, path.join(STATE_DIR, 'rtk.json')), 'the RTK cache was not moved');
-  assert(exists(dir, path.join(STATE_DIR, 'usage.json')), 'the usage cache was not moved');
+  assert(!exists(dir, path.join(STATE_DIR, 'usage.json')), 'a dead usage snapshot was kept');
   assert(exists(dir, LEDGER_PATH), 'the ledger was not moved');
-  assert(readStateFile(dir, 'state.json').usage === true, 'the opt-in did not land in state.json');
+  assert(readStateFile(dir, 'state.json').usage === undefined, 'a network opt-in landed in state.json');
 });
 
 check('uninstall removes the old layout too', () => {
@@ -2024,6 +1913,153 @@ check('uninstall removes the old layout too', () => {
   installer(['--dir', dir, '--uninstall']);
   for (const name of stragglers) assert(!exists(dir, name), `${name} survived the uninstall`);
   assert(!exists(dir, STATE_DIR), 'the state directory survived');
+});
+
+/* ========================================================================== */
+
+console.log('\nstatic build (no self-update, no network)\n');
+
+/**
+ * A preload that records every network call and every child process the
+ * statusline makes. NODE_OPTIONS reaches detached children too, so a job
+ * spawned after stdout is written is still observed.
+ */
+function networkProbe() {
+  const dir = sandbox();
+  const log = path.join(dir, 'probe.log');
+  const preload = path.join(dir, 'probe.js');
+  fs.writeFileSync(preload, `
+    const fs = require('fs');
+    const note = (k, v) => { try { fs.appendFileSync(${JSON.stringify(log)}, k + ' ' + JSON.stringify(v) + '\\n'); } catch {} };
+    for (const m of ['http', 'https']) {
+      const mod = require(m);
+      for (const f of ['request', 'get']) { const o = mod[f]; mod[f] = function (...a) { note('net', m + '.' + f); return o.apply(this, a); }; }
+    }
+    for (const m of ['net', 'tls']) {
+      const mod = require(m);
+      const o = mod.connect; mod.connect = function (...a) { note('net', m + '.connect'); return o.apply(this, a); };
+    }
+    if (typeof globalThis.fetch === 'function') { const o = globalThis.fetch; globalThis.fetch = function (...a) { note('net', 'fetch'); return o.apply(this, a); }; }
+    const cp = require('child_process');
+    for (const f of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync']) {
+      const o = cp[f]; cp[f] = function (cmd, args, ...rest) { note('spawn', [cmd, Array.isArray(args) ? args : []]); return o.call(this, cmd, args, ...rest); };
+    }
+  `, 'utf8');
+  const read = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '');
+  return { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }, read };
+}
+
+/** Let any detached child the render started finish writing to the probe. */
+function settle(ms = 400) {
+  spawnSync(process.execPath, ['-e', `setTimeout(() => {}, ${ms})`]);
+}
+
+check('the render scripts contain no network code', () => {
+  for (const file of [MAIN, SUB]) {
+    const src = fs.readFileSync(file, 'utf8');
+    for (const needle of [
+      "require('https')", "require('http')", "require('net')", "require('tls')",
+      "require('dns')", 'fetch(', 'api.anthropic.com', 'raw.githubusercontent.com',
+      "'fetch', '--quiet'", 'installUpdate', 'cacheUsageSnapshot',
+    ]) {
+      assert(!src.includes(needle), `${path.basename(file)} still contains ${needle}`);
+    }
+  }
+});
+
+check('a render with every networked opt-in set makes no network call and no git fetch', () => {
+  // A git repo with a local/ directory: exactly what armed the old background
+  // fetch. Plus an old state.json asking for auto-update and the usage endpoint,
+  // a fresh usage snapshot, and no debounce stamps at all.
+  const repo = sandbox();
+  spawnSync('git', ['init', '-q', '-b', 'main', repo]);
+  fs.mkdirSync(path.join(repo, 'local'));
+  const id = '00000000-0000-4000-8000-0000000000c1';
+  const dir = usageSandbox(id, { limits: usageLimits(8), marker: false });
+  patchState(dir, { autoUpdate: true, usage: true, files: { 'statusline.js': 'f'.repeat(64) } });
+  const probe = networkProbe();
+
+  const r = run(MAIN, fablePayload(id, { workspace: { current_dir: repo, project_dir: repo } }), {
+    configDir: dir, env: { ...probe.env, CC_STATUSLINE_NORTK: '1' },
+  });
+  settle();
+  assert(r.status === 0, `exit ${r.status}`);
+  assertMatch(r.stdout, `Fable ~${RAW_FABLE_PCT}%`, 'the snapshot must not be trusted');
+
+  const log = probe.read();
+  assert(!/^net /m.test(log), `a network call was made:\n${log}`);
+  assert(!log.includes('"fetch"'), `git fetch was spawned:\n${log}`);
+  assert(!log.includes('--self-update') && !log.includes('--usage-refresh'), `a networked job was spawned:\n${log}`);
+  assert(log.includes('"status"'), `the probe saw no git status at all, so it proves nothing:\n${log}`);
+  assert(!fs.existsSync(path.join(repo, 'local', '.fetch-lock')), 'a fetch lock was written');
+  assert(jobStamp(dir, 'update') === undefined, 'the update job was stamped');
+  assert(jobStamp(dir, 'usage') === undefined, 'the usage job was stamped');
+});
+
+check('--self-update and --usage-refresh are silent no-ops', () => {
+  const dir = sandboxPath();
+  installer(['--dir', dir, '--local', '--main-only']);
+  const file = path.join(dir, 'statusline.js');
+  const before = fs.readFileSync(file, 'utf8');
+  patchState(dir, { autoUpdate: true, usage: true });
+  fs.writeFileSync(path.join(dir, '.credentials.json'),
+    JSON.stringify({ claudeAiOauth: { accessToken: 'x'.repeat(40) } }), 'utf8');
+
+  for (const flag of ['--self-update', '--usage-refresh']) {
+    const probe = networkProbe();
+    const res = spawnSync(process.execPath, [file, flag], {
+      encoding: 'utf8', input: '', cwd: ROOT,
+      env: { ...process.env, CLAUDE_CONFIG_DIR: dir, ...probe.env },
+    });
+    assert(res.status === 0, `${flag}: exit ${res.status}`);
+    assert(res.stdout === '', `${flag} printed ${JSON.stringify(res.stdout)}`);
+    assert(probe.read() === '', `${flag} did something:\n${probe.read()}`);
+  }
+  assert(fs.readFileSync(file, 'utf8') === before, 'the installed script changed');
+  assert(!fs.existsSync(statePath(dir, 'usage.json')), 'a usage snapshot was written');
+});
+
+check('the installer refuses the networked opt-ins and records none', () => {
+  const dir = sandboxPath();
+  for (const flag of ['--auto-update', '--usage']) {
+    const r = installer(['--dir', dir, '--local', flag]);
+    assert(r.status === 1, `${flag}: exit ${r.status}`);
+    assertMatch(r.stderr, 'static build', `${flag} refusal names the reason`);
+  }
+  assert(!exists(dir, 'statusline.js'), 'a refused run still installed');
+
+  const ok = installer(['--dir', dir, '--local', '--no-auto-update', '--no-usage']);
+  assert(ok.status === 0, `the off switches must stay accepted: exit ${ok.status}\n${ok.stderr}`);
+  const state = readStateFile(dir, 'state.json');
+  assert(!('autoUpdate' in state) && !('usage' in state), `opt-ins in state.json: ${JSON.stringify(state)}`);
+  assertNotMatch(installer(['--help']).stdout, '--auto-update', 'help still offers auto-update');
+});
+
+check('reinstalling over a networked install turns both features off and drops the snapshot', () => {
+  const dir = sandboxPath();
+  installer(['--dir', dir, '--local']);
+  patchState(dir, { autoUpdate: true, usage: true });
+  writeStateFile(dir, 'usage.json', { v: 1, at: Date.now(), limits: [] });
+  const r = installer(['--dir', dir, '--local']);
+  assert(r.status === 0, `exit ${r.status}`);
+  assertMatch(r.stdout, 'disabled auto-update', 'auto-update off message');
+  assertMatch(r.stdout, 'disabled usage endpoint', 'usage off message');
+  assert(!exists(dir, path.join(STATE_DIR, 'usage.json')), 'the snapshot survived');
+  const state = readStateFile(dir, 'state.json');
+  assert(!('autoUpdate' in state) && !('usage' in state), 'opt-ins survived the reinstall');
+});
+
+check('every example payload renders through the installed copy', () => {
+  const dir = sandboxPath();
+  installer(['--dir', dir, '--local']);
+  for (const name of ['payload.json', 'payload-api.json', 'payload-minimal.json']) {
+    const r = run(path.join(dir, 'statusline.js'), fs.readFileSync(path.join(ROOT, 'examples', name), 'utf8'), { configDir: dir });
+    assert(r.status === 0, `${name}: exit ${r.status}`);
+    assert(r.lines.length >= 3, `${name}: only ${r.lines.length} line(s)`);
+  }
+  const s = run(path.join(dir, 'subagent-statusline.js'),
+    fs.readFileSync(path.join(ROOT, 'examples', 'subagent-payload.json'), 'utf8'), { configDir: dir });
+  assert(s.status === 0 && s.stdout.trim() !== '', `subagent panel: exit ${s.status}`);
 });
 
 /* ========================================================================== */
