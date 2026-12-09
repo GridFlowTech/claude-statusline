@@ -2130,6 +2130,40 @@ check('verify-static fails a refresh spawn with a different flag', () => {
   assertMatch(r.out, "spawnDebounced with flag '--self-update'", 'flag check');
 });
 
+check('verify-static runtime trap fails a self re-run with a different flag', () => {
+  // Hidden behind a variable so only the runtime layer can judge it.
+  const r = verify(verifyCopy("const F = ['--self-update']; if (!process.argv[2]) require('child_process').spawn(process.execPath, [__filename, ...F], { stdio: 'ignore' }).on('error', () => {});"));
+  assert(r.status === 1, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, '--self-update', 'runtime layer');
+  assertMatch(r.out, 'runtime: blocked attempts', 'runtime layer');
+});
+
+check('verify-static fails an allowed command through a different function', () => {
+  const r = verify(verifyCopy("try { require('child_process').execFileSync('git', ['--no-optional-locks', 'status', '--porcelain=v1', '--branch', '--untracked-files=normal'], { stdio: 'ignore' }); } catch {}"));
+  assert(r.status === 1, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, "FAIL statusline.js: spawns execFileSync('git'", 'source layer');
+  assertMatch(r.out, 'execFileSync git --no-optional-locks status', 'runtime layer');
+});
+
+check('verify-static fails a spawn with shell or argv0 options', () => {
+  const r = verify(verifyCopy("require('child_process').spawnSync('rtk', ['gain', '-p', '-f', 'json'], { shell: '/bin/sh', stdio: 'ignore' });"));
+  assert(r.status === 1, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, 'options {shell:', 'source layer');
+  assertMatch(r.out, 'spawnSync rtk gain -p -f json', 'runtime layer');
+  const o = verify(verifyCopy("const O = { argv0: 'x' }; require('child_process').spawnSync('rtk', ['gain', '-p', '-f', 'json'], { ...O });"));
+  assert(o.status === 1, `spread: exit ${o.status}\n${o.out}`);
+  assertMatch(o.out, 'options {...O}', 'spread options');
+});
+
+check('verify-static keeps string contents exact and sees optional calls', () => {
+  const r = verify(verifyCopy("if (0) require('child_process').spawnSync('rtk', ['gain', '- p', '-f', 'json'], {});"));
+  assert(r.status === 1, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, "spawnSync('rtk', ['gain','- p','-f','json'])", 'whitespace inside a literal');
+  const o = verify(verifyCopy("const cp = require('child_process'); if (0) cp.spawnSync?.('git', ['fetch'], {});"));
+  assert(o.status === 1, `optional call: exit ${o.status}\n${o.out}`);
+  assertMatch(o.out, "spawnSync('git', ['fetch'])", 'optional call');
+});
+
 check('verify-static passes with a temp dir that contains spaces', () => {
   const tmp = path.join(sandbox(), 'dir with spaces');
   fs.mkdirSync(tmp);

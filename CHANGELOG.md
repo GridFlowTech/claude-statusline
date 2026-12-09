@@ -27,12 +27,15 @@ cached usage snapshot.
   or setting is written when a fetched script does not hash to the pinned
   value, in `--dry-run` too. Combined with `--ref <commit sha>` a remote
   install no longer trusts a moving `main`.
-- `scripts/verify-static.js`: reviewer check that the installed scripts load
-  no network module and start only three exact child processes (`git status`
-  with fixed arguments, `rtk gain -p -f json`, and the same script with
-  `--rtk-refresh`), both in the source and under a runtime trap while rendering
-  every example payload. Any other command or argument list, such as
-  `git fetch` or `node -e`, fails the check. Prints the hashes for `--sha256`.
+- `scripts/verify-static.js`: reviewer check for the installed scripts. A
+  source pattern check finds no network module and only three child-process
+  call forms (`git status` with fixed arguments, `rtk gain -p -f json`, and the
+  same script with `--rtk-refresh`, with plain options only: no shell, argv0
+  or env). A runtime trap then renders every example payload and records any
+  network module, fetch or other child process on the paths those renders
+  take. Any other command, function or argument list, such as `git fetch` or
+  `node -e`, fails the check. It is a reviewer aid, not a proof for every
+  possible input. Prints the hashes for `--sha256`.
 
 ## 2026-08-31
 

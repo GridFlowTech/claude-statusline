@@ -10,14 +10,21 @@
  *   1. SOURCE: they require only fs / path / os / child_process, never a
  *      network module (http, https, http2, net, tls, dgram, dns), and contain
  *      no fetch(), WebSocket or XMLHttpRequest call.
- *   2. SOURCE: every child process they start is one of exactly three
- *      command + argument forms: `git --no-optional-locks status ...`,
- *      `rtk gain -p -f json`, or Node re-running the same script with
- *      `--rtk-refresh` (the local rtk refresh). Any other command, or the
- *      same command with other arguments (`git fetch`, `node -e ...`), fails.
+ *   2. SOURCE: every child_process call site matches one of exactly three
+ *      function + command + argument forms: spawnSync `git --no-optional-locks
+ *      status ...`, spawnSync `rtk gain -p -f json`, or spawn of Node
+ *      re-running the same script with `--rtk-refresh` (the local rtk
+ *      refresh). Its options are an object literal with only plain keys
+ *      (cwd, encoding, timeout, windowsHide, maxBuffer, detached, stdio): no
+ *      shell, argv0, env or spread. Anything else (`git fetch`, `node -e`)
+ *      fails. This is a pattern check of the source text, not a proof about
+ *      every possible program.
  *   3. RUNTIME: every example payload renders with a preload that makes any
- *      network module, fetch(), or a spawn outside those three forms throw
- *      and be recorded. Zero recorded attempts is the pass condition.
+ *      network module, fetch(), or a child_process call outside those forms
+ *      (same function, arguments and option keys; the refresh may only re-run
+ *      the script that is running) throw and be recorded. Zero recorded
+ *      attempts is the pass condition. It covers the paths those example
+ *      renders take.
  *
  * It then prints the sha256 of each file, for `install.js --sha256`.
  * Exit 0 = all checks passed, 1 = at least one failed (each failure printed).
@@ -87,7 +94,50 @@ function callArgs(code, open) {
   return args;
 }
 
-const norm = (s) => (s || '').replace(/\s+/g, '').replace(/"/g, "'").replace(/,\]$/, ']');
+/**
+ * Normalise a source fragment for comparison: drop whitespace OUTSIDE string
+ * literals only, turn a "..." literal with no ' inside into '...', and drop a
+ * trailing comma before `]`. String contents are kept byte for byte, so
+ * 'sta tus' never equals 'status'. Template literals are kept as written and
+ * so never match an allowed form.
+ */
+function norm(s) {
+  s = s || '';
+  let out = '', quote = null, body = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') { body += c + (s[++i] || ''); continue; }
+      if (c === quote) {
+        out += quote === '"' && !body.includes("'") ? `'${body}'` : quote + body + quote;
+        quote = null; body = '';
+        continue;
+      }
+      body += c;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+    if (/\s/.test(c)) continue;
+    out += c;
+  }
+  if (quote) out += quote + body;   // unterminated: keep, it cannot match
+  return out.replace(/,\]$/, ']');
+}
+
+// Option keys a spawn site may pass. Anything else (shell, argv0, env, a
+// ...spread that could carry them) fails: those can change what really runs.
+const ALLOWED_OPTION_KEYS = new Set(['cwd', 'encoding', 'timeout', 'windowsHide', 'maxBuffer', 'detached', 'stdio']);
+
+/** Keys of an object-literal source fragment, or null when it is not one. */
+function literalKeys(frag) {
+  const t = (frag || '').trim();
+  if (!t.startsWith('{')) return null;
+  return callArgs(t, 0).filter(Boolean).map((e) => {
+    if (e.startsWith('...')) return '...';
+    const m = /^(['"]?)([A-Za-z_$][\w$]*)\1\s*(:|$)/.exec(e);
+    return m ? m[2] : '?';
+  });
+}
 
 // ---- 1 + 2: source checks --------------------------------------------------
 for (const name of FILES) {
@@ -111,14 +161,20 @@ for (const name of FILES) {
   // (function, X, ARGS) triple must be one of ALLOWED_SPAWN exactly.
   // A bare `.exec(` is RegExp.prototype.exec, not child_process, so the
   // `exec` name only counts when called unqualified (destructured import).
-  const spawns = [...code.matchAll(/(\.?)\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(/g)]
+  // Optional calls (`spawnSync?.(...)`) count too. The options argument must
+  // be an object literal whose keys are all in ALLOWED_OPTION_KEYS.
+  const spawns = [...code.matchAll(/(\.?)\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*(?:\?\.\s*)?\(/g)]
     .filter((m) => !(m[1] === '.' && m[2] === 'exec'))
     .map((m) => {
       const a = callArgs(code, m.index + m[0].length - 1);
-      return { fn: m[2], target: norm(a[0]), args: norm(a[1]) };
+      const keys = literalKeys(a[2]);
+      const badOpts = a.length > 3 || !keys || keys.some((k) => !ALLOWED_OPTION_KEYS.has(k));
+      return { fn: m[2], target: norm(a[0]), args: norm(a[1]), badOpts, opts: norm(a[2]) };
     });
-  const badSpawn = spawns.filter((s) => !ALLOWED_SPAWN.some((a) => a.fn === s.fn && a.target === s.target && a.args === s.args));
-  if (badSpawn.length) fail(`${name}: spawns ${badSpawn.map((s) => `${s.fn}(${s.target}, ${s.args || '<no args>'})`).join('; ')}`);
+  const badSpawn = spawns.filter((s) => s.badOpts || !ALLOWED_SPAWN.some((a) => a.fn === s.fn && a.target === s.target && a.args === s.args));
+  if (badSpawn.length) {
+    fail(`${name}: spawns ${badSpawn.map((s) => `${s.fn}(${s.target}, ${s.args || '<no args>'}${s.badOpts ? `, options ${s.opts || '<none>'}` : ''})`).join('; ')}`);
+  }
   else ok(`${name}: ${spawns.length} spawn site(s), all git status / rtk gain / same-script refresh`);
 
   // The refresh child's flag is a variable at the spawn site: every caller of
@@ -146,17 +202,21 @@ const GIT_ARGS = ${JSON.stringify(GIT_ARGS)};
 const RTK_ARGS = ${JSON.stringify(RTK_ARGS)};
 const FLAGS = ${JSON.stringify(REFRESH_FLAGS)};
 const SCRIPTS = ${JSON.stringify(FILES.map((f) => path.join(ROOT, f)))};
+const OPTION_KEYS = ${JSON.stringify([...ALLOWED_OPTION_KEYS])};
 const SELF = process.execPath;
+// The script this process is running: a refresh may only re-run itself.
+const MAIN = process.argv[1] ? path.resolve(process.argv[1]) : '';
 const record = (what) => { try { fs.appendFileSync(LOG, what + '\\n'); } catch {} };
 const same = (a, b) => Array.isArray(a) && a.length === b.length && a.every((x, i) => x === b[i]);
-function allowed(fn, cmd, args) {
-  // exec / execSync / fork take a shell string or a module: never used.
-  if (!['spawn', 'spawnSync', 'execFile', 'execFileSync'].includes(fn)) return false;
-  if (cmd === 'git') return same(args, GIT_ARGS);
-  if (cmd === 'rtk') return same(args, RTK_ARGS);
-  if (cmd === SELF) {
-    return Array.isArray(args) && args.length === 2 &&
-      SCRIPTS.includes(path.resolve(String(args[0]))) && FLAGS.includes(args[1]);
+function allowed(fn, cmd, args, opts, extra) {
+  if (extra) return false;
+  if (opts !== undefined && (opts === null || typeof opts !== 'object' ||
+      Object.keys(opts).some((k) => !OPTION_KEYS.includes(k)))) return false;
+  if (fn === 'spawnSync' && cmd === 'git') return same(args, GIT_ARGS);
+  if (fn === 'spawnSync' && cmd === 'rtk') return same(args, RTK_ARGS);
+  if (fn === 'spawn' && cmd === SELF) {
+    return SCRIPTS.includes(MAIN) && Array.isArray(args) && args.length === 2 &&
+      path.resolve(String(args[0])) === MAIN && FLAGS.includes(args[1]);
   }
   return false;
 }
@@ -168,9 +228,9 @@ Module._load = function (request, parent, isMain) {
   if (r === 'child_process' && !mod.__trapped) {
     for (const fn of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
       const real = mod[fn];
-      mod[fn] = function (cmd, args) {
+      mod[fn] = function (cmd, args, opts, ...extra) {
         const c = String(cmd);
-        if (!allowed(fn, c, args)) {
+        if (!allowed(fn, c, args, opts, extra.length > 0)) {
           const shown = Array.isArray(args) ? args.join(' ') : '';
           record(fn + ' ' + c + (shown ? ' ' + shown : ''));
           throw new Error('spawn blocked: ' + c);
