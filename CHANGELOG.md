@@ -28,9 +28,11 @@ cached usage snapshot.
   value, in `--dry-run` too. Combined with `--ref <commit sha>` a remote
   install no longer trusts a moving `main`.
 - `scripts/verify-static.js`: reviewer check that the installed scripts load
-  no network module, spawn only `git` / `rtk` / Node, and make zero network
-  attempts when rendering every example payload under a trap. Prints the
-  hashes for `--sha256`.
+  no network module and start only three exact child processes (`git status`
+  with fixed arguments, `rtk gain -p -f json`, and the same script with
+  `--rtk-refresh`), both in the source and under a runtime trap while rendering
+  every example payload. Any other command or argument list, such as
+  `git fetch` or `node -e`, fails the check. Prints the hashes for `--sha256`.
 
 ## 2026-08-31
 

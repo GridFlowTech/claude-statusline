@@ -10,11 +10,14 @@
  *   1. SOURCE: they require only fs / path / os / child_process, never a
  *      network module (http, https, http2, net, tls, dgram, dns), and contain
  *      no fetch(), WebSocket or XMLHttpRequest call.
- *   2. SOURCE: every child process they start is `git`, `rtk`, or Node itself
- *      re-running the same script (the local rtk refresh).
+ *   2. SOURCE: every child process they start is one of exactly three
+ *      command + argument forms: `git --no-optional-locks status ...`,
+ *      `rtk gain -p -f json`, or Node re-running the same script with
+ *      `--rtk-refresh` (the local rtk refresh). Any other command, or the
+ *      same command with other arguments (`git fetch`, `node -e ...`), fails.
  *   3. RUNTIME: every example payload renders with a preload that makes any
- *      network module, fetch() or a spawn of anything else throw and be
- *      recorded. Zero recorded attempts is the pass condition.
+ *      network module, fetch(), or a spawn outside those three forms throw
+ *      and be recorded. Zero recorded attempts is the pass condition.
  *
  * It then prints the sha256 of each file, for `install.js --sha256`.
  * Exit 0 = all checks passed, 1 = at least one failed (each failure printed).
@@ -32,18 +35,59 @@ const ROOT = process.argv[2] ? path.resolve(process.argv[2]) : path.join(__dirna
 const FILES = ['statusline.js', 'subagent-statusline.js'];
 const ALLOWED_MODULES = new Set(['fs', 'path', 'os', 'child_process']);
 const NET_MODULES = ['http', 'https', 'http2', 'net', 'tls', 'dgram', 'dns'];
-const ALLOWED_SPAWN = ['git', 'rtk', 'process.execPath'];
+
+// The only argument vectors a child process may get. Shared by the source and
+// the runtime layer, so the two cannot drift apart.
+const GIT_ARGS = ['--no-optional-locks', 'status', '--porcelain=v1', '--branch', '--untracked-files=normal'];
+const RTK_ARGS = ['gain', '-p', '-f', 'json'];
+const REFRESH_FLAGS = ['--rtk-refresh'];
+const lit = (a) => `[${a.map((s) => `'${s}'`).join(',')}]`;
+// Source forms, compared after whitespace is removed and quotes are unified.
+const ALLOWED_SPAWN = [
+  { fn: 'spawnSync', target: "'git'", args: lit(GIT_ARGS) },
+  { fn: 'spawnSync', target: "'rtk'", args: lit(RTK_ARGS) },
+  { fn: 'spawn', target: 'process.execPath', args: '[__filename,flag]' },
+];
 
 const failures = [];
 const fail = (msg) => { failures.push(msg); console.log(`FAIL ${msg}`); };
 const ok = (msg) => console.log(`ok   ${msg}`);
 
-/** Source with comments and string bodies blanked, so prose cannot trip a check. */
+/** Source with comments blanked, so prose cannot trip a check. */
 function codeOnly(src) {
   return src
     .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
     .replace(/(^|[^:\\])\/\/[^\n]*/g, (m, p) => p + ' '.repeat(m.length - p.length));
 }
+
+/**
+ * Split the argument list of a call whose `(` is at code[open] into top-level
+ * argument strings. Strings and nested brackets are respected.
+ */
+function callArgs(code, open) {
+  const args = [];
+  let depth = 0, cur = '', quote = null;
+  for (let i = open + 1; i < code.length; i++) {
+    const c = code[i];
+    if (quote) {
+      cur += c;
+      if (c === '\\') { cur += code[++i] || ''; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { quote = c; cur += c; continue; }
+    if (c === '(' || c === '[' || c === '{') depth++;
+    if (c === ')' || c === ']' || c === '}') {
+      if (depth === 0) { if (cur.trim()) args.push(cur.trim()); return args; }
+      depth--;
+    }
+    if (c === ',' && depth === 0) { args.push(cur.trim()); cur = ''; continue; }
+    cur += c;
+  }
+  return args;
+}
+
+const norm = (s) => (s || '').replace(/\s+/g, '').replace(/"/g, "'").replace(/,\]$/, ']');
 
 // ---- 1 + 2: source checks --------------------------------------------------
 for (const name of FILES) {
@@ -63,18 +107,28 @@ for (const name of FILES) {
   if (netCalls.length) fail(`${name}: network call pattern ${netCalls.map(String).join(' ')}`);
   else ok(`${name}: no fetch / WebSocket / XMLHttpRequest`);
 
-  // spawn(X, ...) / spawnSync(X, ...) / exec*(X ...): X must be allowed.
+  // spawn(X, ARGS) / spawnSync(X, ARGS) / exec*(X ...) / fork(X ...): the
+  // (function, X, ARGS) triple must be one of ALLOWED_SPAWN exactly.
   // A bare `.exec(` is RegExp.prototype.exec, not child_process, so the
   // `exec` name only counts when called unqualified (destructured import).
-  const spawns = [...code.matchAll(/(\.?)\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(\s*([^,)]+)/g)]
+  const spawns = [...code.matchAll(/(\.?)\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(/g)]
     .filter((m) => !(m[1] === '.' && m[2] === 'exec'))
-    .map((m) => [m[2], m[3].trim()]);
-  const badSpawn = spawns.filter(([, target]) => {
-    const t = target.replace(/^['"]|['"]$/g, '');
-    return !ALLOWED_SPAWN.includes(t);
-  });
-  if (badSpawn.length) fail(`${name}: spawns ${badSpawn.map(([f, t]) => `${f}(${t})`).join(', ')}`);
-  else ok(`${name}: ${spawns.length} spawn site(s), all of ${ALLOWED_SPAWN.join(' / ')}`);
+    .map((m) => {
+      const a = callArgs(code, m.index + m[0].length - 1);
+      return { fn: m[2], target: norm(a[0]), args: norm(a[1]) };
+    });
+  const badSpawn = spawns.filter((s) => !ALLOWED_SPAWN.some((a) => a.fn === s.fn && a.target === s.target && a.args === s.args));
+  if (badSpawn.length) fail(`${name}: spawns ${badSpawn.map((s) => `${s.fn}(${s.target}, ${s.args || '<no args>'})`).join('; ')}`);
+  else ok(`${name}: ${spawns.length} spawn site(s), all git status / rtk gain / same-script refresh`);
+
+  // The refresh child's flag is a variable at the spawn site: every caller of
+  // spawnDebounced must pass a literal, allowed flag.
+  const debounced = [...code.matchAll(/\bspawnDebounced\s*\(/g)]
+    .map((m) => callArgs(code, m.index + m[0].length - 1))
+    .filter((a) => a.length && !/^job$/.test(a[0]));   // skip the definition
+  const badFlag = debounced.filter((a) => !REFRESH_FLAGS.some((f) => norm(a[2]) === `'${f}'`));
+  if (badFlag.length) fail(`${name}: spawnDebounced with flag ${badFlag.map((a) => a[2]).join(', ')}`);
+  else if (debounced.length) ok(`${name}: ${debounced.length} refresh spawn(s), flag ${REFRESH_FLAGS.join(' / ')}`);
 }
 
 // ---- 3: runtime check with a network trap ----------------------------------
@@ -84,11 +138,28 @@ const trap = path.join(tmp, 'trap.js');
 fs.writeFileSync(trap, `
 'use strict';
 const fs = require('fs');
+const path = require('path');
 const Module = require('module');
 const LOG = ${JSON.stringify(trapLog)};
 const NET = ${JSON.stringify(NET_MODULES)};
+const GIT_ARGS = ${JSON.stringify(GIT_ARGS)};
+const RTK_ARGS = ${JSON.stringify(RTK_ARGS)};
+const FLAGS = ${JSON.stringify(REFRESH_FLAGS)};
+const SCRIPTS = ${JSON.stringify(FILES.map((f) => path.join(ROOT, f)))};
 const SELF = process.execPath;
 const record = (what) => { try { fs.appendFileSync(LOG, what + '\\n'); } catch {} };
+const same = (a, b) => Array.isArray(a) && a.length === b.length && a.every((x, i) => x === b[i]);
+function allowed(fn, cmd, args) {
+  // exec / execSync / fork take a shell string or a module: never used.
+  if (!['spawn', 'spawnSync', 'execFile', 'execFileSync'].includes(fn)) return false;
+  if (cmd === 'git') return same(args, GIT_ARGS);
+  if (cmd === 'rtk') return same(args, RTK_ARGS);
+  if (cmd === SELF) {
+    return Array.isArray(args) && args.length === 2 &&
+      SCRIPTS.includes(path.resolve(String(args[0]))) && FLAGS.includes(args[1]);
+  }
+  return false;
+}
 const orig = Module._load;
 Module._load = function (request, parent, isMain) {
   const r = String(request).replace(/^node:/, '');
@@ -97,9 +168,13 @@ Module._load = function (request, parent, isMain) {
   if (r === 'child_process' && !mod.__trapped) {
     for (const fn of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
       const real = mod[fn];
-      mod[fn] = function (cmd) {
+      mod[fn] = function (cmd, args) {
         const c = String(cmd);
-        if (c !== 'git' && c !== 'rtk' && c !== SELF) { record(fn + ' ' + c); throw new Error('spawn blocked: ' + c); }
+        if (!allowed(fn, c, args)) {
+          const shown = Array.isArray(args) ? args.join(' ') : '';
+          record(fn + ' ' + c + (shown ? ' ' + shown : ''));
+          throw new Error('spawn blocked: ' + c);
+        }
         return real.apply(this, arguments);
       };
     }
@@ -112,7 +187,10 @@ globalThis.fetch = function () { record('fetch'); throw new Error('fetch blocked
 
 const cfg = path.join(tmp, 'claude');
 fs.mkdirSync(cfg);
-const env = { ...process.env, CLAUDE_CONFIG_DIR: cfg, NO_COLOR: '1', NODE_OPTIONS: `--require ${trap}` };
+// Quoted the same way as the test suite's probe (test/run.js networkProbe):
+// NODE_OPTIONS is split on spaces, so an unquoted temp path with a space in it
+// would load the wrong file.
+const env = { ...process.env, CLAUDE_CONFIG_DIR: cfg, NO_COLOR: '1', NODE_OPTIONS: `--require ${JSON.stringify(trap)}` };
 const examples = path.join(ROOT, 'examples');
 const runs = [
   ['statusline.js', 'payload.json'],

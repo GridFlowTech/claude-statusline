@@ -2062,6 +2062,82 @@ check('every example payload renders through the installed copy', () => {
   assert(s.status === 0 && s.stdout.trim() !== '', `subagent panel: exit ${s.status}`);
 });
 
+/* --- scripts/verify-static.js ------------------------------------------- */
+
+const VERIFY = path.join(ROOT, 'scripts', 'verify-static.js');
+
+/**
+ * A copy of the installed scripts + examples, with `inject` inserted right
+ * after statusline.js's 'use strict' so it runs on every render.
+ */
+function verifyCopy(inject) {
+  const dir = sandbox();
+  for (const f of ['statusline.js', 'subagent-statusline.js']) fs.copyFileSync(path.join(ROOT, f), path.join(dir, f));
+  fs.mkdirSync(path.join(dir, 'examples'));
+  for (const f of fs.readdirSync(path.join(ROOT, 'examples'))) {
+    fs.copyFileSync(path.join(ROOT, 'examples', f), path.join(dir, 'examples', f));
+  }
+  if (inject) {
+    const file = path.join(dir, 'statusline.js');
+    const src = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, src.replace("'use strict';\n", `'use strict';\n${inject}\n`), 'utf8');
+  }
+  return dir;
+}
+
+function verify(dir, env = {}) {
+  const res = spawnSync(process.execPath, dir ? [VERIFY, dir] : [VERIFY], {
+    encoding: 'utf8', env: { ...process.env, ...env }, timeout: 60000,
+  });
+  return { status: res.status, out: (res.stdout || '') + (res.stderr || '') };
+}
+
+check('verify-static passes on this checkout', () => {
+  const r = verify();
+  assert(r.status === 0, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, 'all checks passed', 'verdict');
+});
+
+check('verify-static fails a git fetch, in source and at runtime', () => {
+  const r = verify(verifyCopy("require('child_process').spawnSync('git', ['fetch', '--quiet'], { stdio: 'ignore' });"));
+  assert(r.status === 1, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, "FAIL statusline.js: spawns spawnSync('git', ['fetch','--quiet'])", 'source layer');
+  assertMatch(r.out, 'spawnSync git fetch --quiet', 'runtime layer');
+});
+
+check('verify-static fails git with the allowed name but other arguments hidden in a variable', () => {
+  const r = verify(verifyCopy("const A = ['fetch']; require('child_process').spawnSync('git', A, { stdio: 'ignore' });"));
+  assert(r.status === 1, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, "spawns spawnSync('git', A)", 'source layer');
+  assertMatch(r.out, 'spawnSync git fetch', 'runtime layer');
+});
+
+check('verify-static fails unrelated Node execution', () => {
+  const r = verify(verifyCopy("require('child_process').spawnSync(process.execPath, ['-e', '1'], { stdio: 'ignore' });"));
+  assert(r.status === 1, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, "FAIL statusline.js: spawns spawnSync(process.execPath, ['-e','1'])", 'source layer');
+  assertMatch(r.out, `spawnSync ${process.execPath} -e 1`, 'runtime layer');
+});
+
+check('verify-static fails a refresh spawn with a different flag', () => {
+  const dir = verifyCopy('');
+  const file = path.join(dir, 'statusline.js');
+  const src = fs.readFileSync(file, 'utf8');
+  assert(src.includes("'--rtk-refresh', dir)"), 'fixture: refresh call site not found');
+  fs.writeFileSync(file, src.replace("'--rtk-refresh', dir)", "'--self-update', dir)"), 'utf8');
+  const r = verify(dir);
+  assert(r.status === 1, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, "spawnDebounced with flag '--self-update'", 'flag check');
+});
+
+check('verify-static passes with a temp dir that contains spaces', () => {
+  const tmp = path.join(sandbox(), 'dir with spaces');
+  fs.mkdirSync(tmp);
+  const r = verify(null, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+  assert(r.status === 0, `exit ${r.status}\n${r.out}`);
+  assertMatch(r.out, 'runtime: 0 network / foreign-spawn attempts', 'runtime ran under the trap');
+});
+
 /* ========================================================================== */
 
 for (const dir of sandboxes) {
